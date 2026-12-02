@@ -24,10 +24,6 @@ struct Cli {
     #[arg(long, global = true, default_value = "can0")]
     interface: String,
 
-    /// Path to an ECU config file; defaults to the built-in ecus.json.
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-
     /// ECU name from config (for example BMS or VCU)
     #[arg(long)]
     ecu: Option<String>,
@@ -70,11 +66,7 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
 
-    let config_file = match cli.config {
-        Some(path) => config::load(&path)?,
-        None => config::parse(config::BUILT_IN_ECUS_JSON)
-            .context("failed to parse built-in ecus.json")?,
-    };
+    let config_file = config::built_in();
     let interface = cli.interface;
     let command = cli.command;
     if let Command::Serve { port } = command {

@@ -3,8 +3,9 @@
 use crate::{
     can::{CanFrame, SocketCan},
     protocol,
-    types::{BootStatus, EcuDefinition, Firmware},
+    types::{BootStatus, Firmware},
 };
+use ajax_config::types::EcuDefinition;
 use anyhow::{Context, Result};
 use std::{
     io::{self, Write},

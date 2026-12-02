@@ -20,7 +20,8 @@ use axum::{
 };
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::{can::SocketCan, config, firmware, flash::FirmwareFlashManager, types::ConfigFile};
+use crate::{can::SocketCan, config, firmware, flash::FirmwareFlashManager};
+use ajax_config::types::ConfigFile;
 
 const MAX_UPLOAD: usize = 64 * 1024 * 1024;
 type ApiError = (StatusCode, String);
@@ -280,7 +281,7 @@ mod tests {
     fn rejects_invalid_uploads() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let server = Arc::new(Server {
-                config: ConfigFile { schema_version: 1, can_line_bitrate: 500_000, application_boot_request_data: vec![0xB0, 0x07, 0x10, 0xAD], platforms: Default::default(), ecus: Default::default() },
+                config: ConfigFile { application_boot_request_data: vec![0xB0, 0x07, 0x10, 0xAD], platforms: Default::default(), ecus: Default::default() },
                 interface: "nonexistent-test-interface".into(),
                 operation: Arc::new(Semaphore::new(1)),
             });
@@ -329,7 +330,7 @@ mod tests {
     fn accepts_hex_and_reports_upload_errors() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let server = Arc::new(Server {
-                config: config::parse(config::BUILT_IN_ECUS_JSON).unwrap(),
+                config: config::built_in(),
                 interface: "nonexistent-test-interface".into(),
                 operation: Arc::new(Semaphore::new(1)),
             });

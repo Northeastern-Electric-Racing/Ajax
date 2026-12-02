@@ -1,6 +1,7 @@
 //! Loads ELF, HEX, and BIN firmware and checks it fits the ECU's flash.
 
-use crate::types::{Firmware, PlatformDefinition};
+use crate::types::Firmware;
+use ajax_config::types::PlatformDefinition;
 use anyhow::{Context, Result};
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -309,7 +310,7 @@ fn u32_le(data: &[u8], offset: usize) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Region;
+    use ajax_config::types::Region;
     use std::io::Write;
 
     const PLATFORM: PlatformDefinition = PlatformDefinition {
