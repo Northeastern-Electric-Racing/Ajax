@@ -2,19 +2,23 @@
 
 use crate::{
     can::{CanFrame, SocketCan},
-    protocol,
+    protocol::{self, WriteReply},
     types::{BootStatus, Firmware},
 };
 use ajax_config::types::EcuDefinition;
 use anyhow::{Context, Result};
 use std::{
+    fmt,
     io::{self, Write},
     thread,
     time::{Duration, Instant},
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const PACKET_TIMEOUT: Duration = Duration::from_millis(500);
+/// Wait for Ready, a frame ACK, or Written.
+const WRITE_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+/// Wait for START_UPDATE, which erases the image's sectors.
+const ERASE_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 const BOOT_DELAY: Duration = Duration::from_millis(750);
 const MAX_ATTEMPTS: usize = 3;
@@ -25,6 +29,18 @@ enum AckStatus {
     Nack,
     Timeout,
 }
+
+/// A NACKed command; retrying gets the same answer.
+#[derive(Debug)]
+struct Rejected(u8);
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bootloader rejected command 0x{:02X}", self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 /// Runs bootloader commands for one ECU over a CAN socket.
 pub struct FirmwareFlashManager {
@@ -127,7 +143,7 @@ impl FirmwareFlashManager {
             let length = protocol::MAXIMUM_WRITE_SIZE.min(image.data.len() - completed);
             let block = &image.data[completed..completed + length];
             let offset = completed as u32;
-            self.retry_write_block(offset, block)?;
+            self.write_block(offset, block)?;
             completed += length;
 
             let percent = 8.0 + 84.0 * completed as f64 / image.data.len() as f64;
@@ -178,32 +194,15 @@ impl FirmwareFlashManager {
             (image.crc32 >> 8) as u8,
             image.crc32 as u8,
         ];
-        self.send_command_wait_ack(&request, protocol::START_UPDATE, COMMAND_TIMEOUT)
+        self.send_command_wait_ack(&request, protocol::START_UPDATE, ERASE_TIMEOUT)
     }
 
-    fn retry_write_block(&self, offset: u32, data: &[u8]) -> Result<()> {
-        for attempt in 1..=MAX_ATTEMPTS {
-            match self.write_block(offset, data)? {
-                AckStatus::Ack => return Ok(()),
-                AckStatus::Nack => {
-                    if attempt < MAX_ATTEMPTS {
-                        self.wait(RETRY_DELAY)?;
-                    }
-                }
-                AckStatus::Timeout => {
-                    anyhow::bail!("write block timed out");
-                }
-            }
-        }
-
-        anyhow::bail!("write block rejected after {MAX_ATTEMPTS} attempts")
-    }
-
-    /// Writes one block: a WRITE_MEMORY request, then the data as sequenced packets.
-    fn write_block(&self, offset: u32, data: &[u8]) -> Result<AckStatus> {
+    /// Writes one block, resending the request after a timeout to resume where the bootloader left off.
+    fn write_block(&self, offset: u32, data: &[u8]) -> Result<()> {
         anyhow::ensure!(
-            data.len() <= protocol::MAXIMUM_WRITE_SIZE,
-            "write block too large"
+            !data.is_empty() && data.len() <= protocol::MAXIMUM_WRITE_SIZE,
+            "write block must be 1 to {} bytes",
+            protocol::MAXIMUM_WRITE_SIZE
         );
 
         let length = u16::try_from(data.len())?;
@@ -212,103 +211,86 @@ impl FirmwareFlashManager {
         request[1..5].copy_from_slice(&offset.to_be_bytes());
         request[5..7].copy_from_slice(&length.to_be_bytes());
 
-        self.can.clear()?;
+        let frames: Vec<&[u8]> = data.chunks(protocol::WRITE_FRAME_PAYLOAD_SIZE).collect();
 
-        match self.retry_write_request(&request)? {
-            AckStatus::Ack => {}
-            AckStatus::Nack => return Ok(AckStatus::Nack),
-            AckStatus::Timeout => {
-                anyhow::bail!("timed out waiting for initial WRITE_MEMORY ACK after retries")
-            }
-        }
+        // Attempts in a row without progress.
+        let mut stalled_attempts = 0;
+        let mut furthest_frame = 0usize;
 
-        let mut offset = 0usize;
-        let mut sequence = 0u8;
-
-        while offset < data.len() {
-            let payload_length = protocol::WRITE_FRAME_PAYLOAD_SIZE.min(data.len() - offset);
-
-            let mut frame = Vec::with_capacity(payload_length + 1);
-            frame.push(sequence);
-            frame.extend_from_slice(&data[offset..offset + payload_length]);
-
-            match self.retry_write_packet(sequence, &frame)? {
-                AckStatus::Ack => {}
-                AckStatus::Nack => return Ok(AckStatus::Nack),
-                AckStatus::Timeout => {
-                    anyhow::bail!(
-                        "write packet sequence {sequence} timed out after {MAX_WRITE_ATTEMPTS} attempts"
-                    )
-                }
-            }
-
-            offset += payload_length;
-            sequence = sequence.wrapping_add(1);
-        }
-
-        match self.retry_final_write_ack(&request)? {
-            AckStatus::Ack => Ok(AckStatus::Ack),
-            AckStatus::Nack => Ok(AckStatus::Nack),
-            AckStatus::Timeout => {
-                anyhow::bail!(
-                    "timed out waiting for final WRITE_MEMORY ACK after {MAX_WRITE_ATTEMPTS} attempts"
+        loop {
+            let written = self
+                .write_block_attempt(
+                    &request,
+                    &frames,
+                    &mut furthest_frame,
+                    &mut stalled_attempts,
                 )
+                .with_context(|| format!("writing block at 0x{offset:08X}"))?;
+            if written {
+                return Ok(());
             }
+            anyhow::ensure!(
+                stalled_attempts < MAX_WRITE_ATTEMPTS,
+                "block at 0x{offset:08X} made no progress after {MAX_WRITE_ATTEMPTS} attempts"
+            );
+            self.wait(RETRY_DELAY)?;
         }
     }
 
-    fn retry_write_request(&self, request: &[u8]) -> Result<AckStatus> {
-        for attempt in 1..=MAX_WRITE_ATTEMPTS {
-            self.can.send(self.ecu.request_can_id()?, request)?;
+    /// Sends the request and remaining frames; returns true once the block is written.
+    fn write_block_attempt(
+        &self,
+        request: &[u8],
+        frames: &[&[u8]],
+        furthest_frame: &mut usize,
+        stalled_attempts: &mut usize,
+    ) -> Result<bool> {
+        self.can.clear()?;
+        self.can.send(self.ecu.request_can_id()?, request)?;
+        *stalled_attempts += 1;
 
-            match self.wait_ack_status(protocol::WRITE_MEMORY, COMMAND_TIMEOUT)? {
-                AckStatus::Ack => return Ok(AckStatus::Ack),
-                AckStatus::Nack => return Ok(AckStatus::Nack),
-                AckStatus::Timeout => {
-                    if attempt < MAX_WRITE_ATTEMPTS {
-                        self.wait(RETRY_DELAY)?;
-                    }
-                }
+        let reply = self.wait_write_reply(WRITE_REPLY_TIMEOUT, |reply| {
+            matches!(reply, WriteReply::Ready(_) | WriteReply::Written)
+        })?;
+        let first = match reply {
+            Some(WriteReply::Written) => return Ok(true),
+            Some(WriteReply::Ready(next)) => usize::from(next),
+            _ => return Ok(false),
+        };
+        anyhow::ensure!(
+            first < frames.len(),
+            "bootloader asked to resume at frame {first}, but the block has {} frames",
+            frames.len()
+        );
+        if first > *furthest_frame {
+            *furthest_frame = first;
+            *stalled_attempts = 1;
+        }
+
+        let data_id = self.ecu.write_data_can_id()?;
+        let mut packet = Vec::with_capacity(protocol::WRITE_FRAME_PAYLOAD_SIZE + 1);
+        for (index, payload) in frames.iter().enumerate().skip(first) {
+            let sequence = u8::try_from(index).context("block has more than 256 frames")?;
+            packet.clear();
+            packet.push(sequence);
+            packet.extend_from_slice(payload);
+            self.can.send(data_id, &packet)?;
+
+            // Written also confirms the last frame.
+            let last = index + 1 == frames.len();
+            match self.wait_write_reply(WRITE_REPLY_TIMEOUT, |reply| {
+                reply == WriteReply::FrameStored(sequence) || (last && reply == WriteReply::Written)
+            })? {
+                Some(WriteReply::Written) => return Ok(true),
+                Some(_) => {}
+                None => return Ok(false),
             }
         }
 
-        Ok(AckStatus::Timeout)
-    }
-
-    fn retry_write_packet(&self, sequence: u8, frame: &[u8]) -> Result<AckStatus> {
-        for attempt in 1..=MAX_WRITE_ATTEMPTS {
-            self.can.send(self.ecu.write_data_can_id()?, frame)?;
-
-            match self.wait_write_packet_ack(sequence, PACKET_TIMEOUT)? {
-                AckStatus::Ack => return Ok(AckStatus::Ack),
-                AckStatus::Nack => return Ok(AckStatus::Nack),
-                AckStatus::Timeout => {
-                    if attempt < MAX_WRITE_ATTEMPTS {
-                        self.wait(RETRY_DELAY)?;
-                    }
-                }
-            }
-        }
-
-        Ok(AckStatus::Timeout)
-    }
-
-    fn retry_final_write_ack(&self, request: &[u8]) -> Result<AckStatus> {
-        for attempt in 1..=MAX_WRITE_ATTEMPTS {
-            match self.wait_ack_status(protocol::WRITE_MEMORY, COMMAND_TIMEOUT)? {
-                AckStatus::Ack => return Ok(AckStatus::Ack),
-                AckStatus::Nack => return Ok(AckStatus::Nack),
-                AckStatus::Timeout => {
-                    if attempt < MAX_WRITE_ATTEMPTS {
-                        self.wait(RETRY_DELAY)?;
-                        // Resending the request makes the bootloader re-ACK a block it already wrote.
-                        self.can.send(self.ecu.request_can_id()?, request)?;
-                    }
-                }
-            }
-        }
-
-        Ok(AckStatus::Timeout)
+        // Wait for the flash write.
+        Ok(self
+            .wait_write_reply(WRITE_REPLY_TIMEOUT, |reply| reply == WriteReply::Written)?
+            .is_some())
     }
 
     /// Asks the bootloader for the CRC of the written image.
@@ -331,8 +313,12 @@ impl FirmwareFlashManager {
         self.wait_ack(command, timeout)
     }
 
-    /// Waits for the ACK of one data packet, matched by its sequence number.
-    fn wait_write_packet_ack(&self, sequence: u8, timeout: Duration) -> Result<AckStatus> {
+    /// Waits for a WRITE_MEMORY reply that `wanted` accepts; a NACK aborts the flash.
+    fn wait_write_reply(
+        &self,
+        timeout: Duration,
+        wanted: impl Fn(WriteReply) -> bool,
+    ) -> Result<Option<WriteReply>> {
         let response_id = self.ecu.response_can_id()?;
         let deadline = Instant::now() + timeout;
 
@@ -342,33 +328,26 @@ impl FirmwareFlashManager {
             let Some(frame) = self.can.receive(remaining)? else {
                 break;
             };
-
-            if frame.id != response_id
-                || frame.data.len() < 2
-                || frame.data[1] != protocol::WRITE_MEMORY
-            {
+            if frame.id != response_id {
                 continue;
             }
 
-            if frame.data[0] == protocol::NACK {
-                return Ok(AckStatus::Nack);
-            }
-
-            if frame.data.len() == 3 && frame.data[0] == protocol::ACK && frame.data[2] == sequence
-            {
-                return Ok(AckStatus::Ack);
+            match protocol::parse_write_reply(&frame.data) {
+                Some(WriteReply::Rejected(reason)) => {
+                    anyhow::bail!("bootloader rejected the write: {reason}")
+                }
+                Some(reply) if wanted(reply) => return Ok(Some(reply)),
+                _ => {}
             }
         }
 
-        Ok(AckStatus::Timeout)
+        Ok(None)
     }
 
     fn wait_ack(&self, command: u8, timeout: Duration) -> Result<()> {
         match self.wait_ack_status(command, timeout)? {
             AckStatus::Ack => Ok(()),
-            AckStatus::Nack => {
-                anyhow::bail!("bootloader rejected command 0x{command:02X}")
-            }
+            AckStatus::Nack => Err(Rejected(command).into()),
             AckStatus::Timeout => {
                 anyhow::bail!("timed out waiting for ACK to command 0x{command:02X}")
             }
@@ -425,7 +404,7 @@ impl FirmwareFlashManager {
         anyhow::bail!("timed out waiting for response to command 0x{command:02X}")
     }
 
-    /// Runs `operation` up to `MAX_ATTEMPTS` times, returning the last error.
+    /// Runs `operation` up to `MAX_ATTEMPTS` times, returning the last error; a NACK stops at once.
     fn retry<T, F>(&self, name: &str, mut operation: F) -> Result<T>
     where
         F: FnMut() -> Result<T>,
@@ -435,6 +414,9 @@ impl FirmwareFlashManager {
             self.can.check_cancelled()?;
             match operation() {
                 Ok(value) => return Ok(value),
+                Err(error) if error.is::<Rejected>() => {
+                    return Err(error.context(format!("{name} failed")));
+                }
                 Err(error) => {
                     last = Some(error);
                     if attempt < MAX_ATTEMPTS {
