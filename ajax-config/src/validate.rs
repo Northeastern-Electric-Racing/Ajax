@@ -17,8 +17,8 @@ pub fn validate_config(text: &str) -> Result<ConfigFile> {
     }
     ensure!(!config.ecus.is_empty(), "configuration has no ECUs");
     ensure!(
-        (1..=8).contains(&config.application_boot_request_data.len()),
-        "application boot request must contain 1..8 bytes"
+        config.application_boot_request_data.len() == 4,
+        "application boot request must contain exactly 4 bytes"
     );
     let mut ids = HashSet::new();
     for (name, ecu) in &config.ecus {
