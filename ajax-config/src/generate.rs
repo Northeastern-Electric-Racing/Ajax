@@ -21,14 +21,14 @@ pub fn generate_config(config: &ConfigFile) -> String {
         .iter()
         .map(|byte| format!("{byte:#04x}"))
         .collect();
-    let platforms: String = config
-        .platforms
+    let mcus: String = config
+        .mcus
         .iter()
-        .map(|(name, platform)| {
+        .map(|(name, mcu)| {
             format!(
-                "({name:?}.to_owned(), ajax_config::types::PlatformDefinition {{ flash: {}, ram: {} }}),\n",
-                region(platform.flash),
-                region(platform.ram)
+                "({name:?}.to_owned(), ajax_config::types::McuDefinition {{ flash: {}, ram: {} }}),\n",
+                region(mcu.flash),
+                region(mcu.ram)
             )
         })
         .collect();
@@ -37,8 +37,8 @@ pub fn generate_config(config: &ConfigFile) -> String {
         .iter()
         .map(|(name, ecu)| {
             format!(
-                "({name:?}.to_owned(), ajax_config::types::EcuDefinition {{ platform: {:?}.to_owned(), can: ajax_config::types::CanConfig {{ request_id: {}, response_id: {}, write_data_id: {}, boot_request_id: {} }} }}),\n",
-                ecu.platform,
+                "({name:?}.to_owned(), ajax_config::types::EcuDefinition {{ mcu: {:?}.to_owned(), can: ajax_config::types::CanConfig {{ request_id: {}, response_id: {}, write_data_id: {}, boot_request_id: {} }} }}),\n",
+                ecu.mcu,
                 id(ecu.can.request_id),
                 id(ecu.can.response_id),
                 id(ecu.can.write_data_id),
@@ -50,7 +50,7 @@ pub fn generate_config(config: &ConfigFile) -> String {
         "pub fn built_in() -> ajax_config::types::ConfigFile {{
     ajax_config::types::ConfigFile {{
         application_boot_request_data: vec![{}],
-        platforms: std::collections::BTreeMap::from([\n{platforms}]),
+        mcus: std::collections::BTreeMap::from([\n{mcus}]),
         ecus: std::collections::BTreeMap::from([\n{ecus}]),
     }}
 }}

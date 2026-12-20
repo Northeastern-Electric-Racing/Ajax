@@ -8,14 +8,16 @@ use serde::Deserialize;
 pub struct ConfigFile {
     #[serde(deserialize_with = "bytes")]
     pub application_boot_request_data: Vec<u8>,
-    pub platforms: std::collections::BTreeMap<String, PlatformDefinition>,
+    // Accept the old name until ecus.json uses `mcus`.
+    #[serde(alias = "platforms")]
+    pub mcus: std::collections::BTreeMap<String, McuDefinition>,
     pub ecus: std::collections::BTreeMap<String, EcuDefinition>,
 }
 
-/// A chip's application flash and RAM regions.
+/// An MCU's application flash and RAM regions.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PlatformDefinition {
+pub struct McuDefinition {
     pub flash: Region,
     pub ram: Region,
 }
@@ -39,7 +41,8 @@ impl Region {
 /// One ECU from ecus.json.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EcuDefinition {
-    pub platform: String,
+    #[serde(alias = "platform")]
+    pub mcu: String,
     pub can: CanConfig,
 }
 

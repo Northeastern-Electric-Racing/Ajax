@@ -4,14 +4,14 @@ use crate::types::ConfigFile;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
 
-/// Parses ecus.json and checks its platforms, ECU names, and CAN IDs.
+/// Parses ecus.json and checks its MCUs, ECU names, and CAN IDs.
 pub fn validate_config(text: &str) -> Result<ConfigFile> {
     let config: ConfigFile = serde_json::from_str(text)?;
-    for (name, platform) in &config.platforms {
-        for (region, value) in [("flash", platform.flash), ("ram", platform.ram)] {
+    for (name, mcu) in &config.mcus {
+        for (region, value) in [("flash", mcu.flash), ("ram", mcu.ram)] {
             ensure!(
                 value.size > 0 && value.address.checked_add(value.size).is_some(),
-                "invalid {region} region for platform {name}"
+                "invalid {region} region for MCU {name}"
             );
         }
     }
@@ -31,9 +31,9 @@ pub fn validate_config(text: &str) -> Result<ConfigFile> {
             "invalid ECU name {name}; use lowercase letters, digits, hyphens, or underscores"
         );
         ensure!(
-            config.platforms.contains_key(&ecu.platform),
-            "unknown platform {} for {name}",
-            ecu.platform
+            config.mcus.contains_key(&ecu.mcu),
+            "unknown MCU {} for {name}",
+            ecu.mcu
         );
         for id in [
             ecu.can.request_id,

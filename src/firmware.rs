@@ -1,14 +1,14 @@
 //! Loads ELF, HEX, and BIN firmware and checks it fits the ECU's flash.
 
 use crate::types::Firmware;
-use ajax_config::types::PlatformDefinition;
+use ajax_config::types::McuDefinition;
 use anyhow::{Context, Result};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const CRC_POLYNOMIAL: u32 = 0x04C1_1DB7;
 
 /// Loads an image by file extension, or by ELF header if there is none, and validates it.
-pub fn load(path: &Path, platform: &PlatformDefinition) -> Result<Firmware> {
+pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
     let extension = path
         .extension()
         .and_then(|s| s.to_str())
@@ -16,16 +16,16 @@ pub fn load(path: &Path, platform: &PlatformDefinition) -> Result<Firmware> {
         .to_ascii_lowercase();
 
     let firmware = match extension.as_str() {
-        "bin" => load_bin(path, platform)?,
-        "hex" | "ihex" => create_mapped(platform, "HEX", load_hex(path, platform)?)?,
-        "elf" | "axf" => create_mapped(platform, "ELF", load_elf(path, platform)?)?,
-        _ if has_elf_magic(path)? => create_mapped(platform, "ELF", load_elf(path, platform)?)?,
+        "bin" => load_bin(path, mcu)?,
+        "hex" | "ihex" => create_mapped(mcu, "HEX", load_hex(path, mcu)?)?,
+        "elf" | "axf" => create_mapped(mcu, "ELF", load_elf(path, mcu)?)?,
+        _ if has_elf_magic(path)? => create_mapped(mcu, "ELF", load_elf(path, mcu)?)?,
         _ => anyhow::bail!(
             "unsupported firmware format; expected .bin, .hex, .ihex, .elf, .axf, or an extensionless ELF binary"
         ),
     };
 
-    validate(&firmware, platform)?;
+    validate(&firmware, mcu)?;
     Ok(firmware)
 }
 
@@ -43,19 +43,19 @@ fn has_elf_magic(path: &Path) -> Result<bool> {
 }
 
 /// Loads a raw binary, placed at the start of the flash region.
-fn load_bin(path: &Path, platform: &PlatformDefinition) -> Result<Firmware> {
+fn load_bin(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
     let data = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     anyhow::ensure!(!data.is_empty(), "BIN file is empty");
     Ok(Firmware {
         crc32: crc32_stm32(&data),
         data,
-        address: platform.flash.address,
+        address: mcu.flash.address,
         format: "BIN",
     })
 }
 
 /// Parses Intel HEX records into bytes by address.
-fn load_hex(path: &Path, platform: &PlatformDefinition) -> Result<BTreeMap<u32, u8>> {
+fn load_hex(path: &Path, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
     let text = String::from_utf8(fs::read(path)?)
         .ok()
         .context("HEX file is not text")?;
@@ -102,8 +102,8 @@ fn load_hex(path: &Path, platform: &PlatformDefinition) -> Result<BTreeMap<u32, 
                 let address = address_base + offset;
                 // Check before storing the data, so a large file cannot use up memory.
                 anyhow::ensure!(
-                    address >= platform.flash.address
-                        && (address as u64 + length as u64) <= platform.flash.end() as u64,
+                    address >= mcu.flash.address
+                        && (address as u64 + length as u64) <= mcu.flash.end() as u64,
                     "HEX data at 0x{address:08X} is outside the flash region"
                 );
                 for (i, value) in payload.iter().enumerate() {
@@ -131,7 +131,7 @@ fn load_hex(path: &Path, platform: &PlatformDefinition) -> Result<BTreeMap<u32, 
 }
 
 /// Collects the bytes of loadable 32-bit ARM ELF segments by address.
-fn load_elf(path: &Path, platform: &PlatformDefinition) -> Result<BTreeMap<u32, u8>> {
+fn load_elf(path: &Path, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
     let elf = fs::read(path)?;
     anyhow::ensure!(elf.len() >= 52, "ELF file is too short");
     anyhow::ensure!(&elf[0..4] == b"\x7FELF", "invalid ELF magic");
@@ -170,12 +170,12 @@ fn load_elf(path: &Path, platform: &PlatformDefinition) -> Result<BTreeMap<u32, 
         };
 
         // RAM-only segments are not flashed; everything else must fit the flash region.
-        if file_size == 0 || (platform.ram.address..platform.ram.end()).contains(&address) {
+        if file_size == 0 || (mcu.ram.address..mcu.ram.end()).contains(&address) {
             continue;
         }
         anyhow::ensure!(
-            address >= platform.flash.address
-                && (address as u64 + file_size as u64) <= platform.flash.end() as u64,
+            address >= mcu.flash.address
+                && (address as u64 + file_size as u64) <= mcu.flash.end() as u64,
             "ELF segment at 0x{address:08X} is outside the flash region"
         );
         anyhow::ensure!(
@@ -192,7 +192,7 @@ fn load_elf(path: &Path, platform: &PlatformDefinition) -> Result<BTreeMap<u32, 
 
 /// Flattens bytes by address into one image from the flash start, filling gaps with 0xFF.
 fn create_mapped(
-    platform: &PlatformDefinition,
+    mcu: &McuDefinition,
     format: &'static str,
     memory: BTreeMap<u32, u8>,
 ) -> Result<Firmware> {
@@ -202,13 +202,13 @@ fn create_mapped(
         .ok_or_else(|| anyhow::anyhow!("firmware contains no flash data"))?;
     let last = *memory.keys().next_back().unwrap();
     anyhow::ensure!(
-        first == platform.flash.address,
+        first == mcu.flash.address,
         "firmware starts at 0x{first:08X}; expected 0x{:08X}",
-        platform.flash.address
+        mcu.flash.address
     );
     // Check before allocating the flat image.
     anyhow::ensure!(
-        last < platform.flash.end(),
+        last < mcu.flash.end(),
         "firmware is larger than the flash region"
     );
 
@@ -225,30 +225,30 @@ fn create_mapped(
 }
 
 /// Checks the image's address and size, and that its vector table points into RAM and flash.
-fn validate(firmware: &Firmware, platform: &PlatformDefinition) -> Result<()> {
+fn validate(firmware: &Firmware, mcu: &McuDefinition) -> Result<()> {
     anyhow::ensure!(
         firmware.data.len() >= 8,
         "firmware does not contain a complete vector table"
     );
     anyhow::ensure!(
-        firmware.address == platform.flash.address,
+        firmware.address == mcu.flash.address,
         "firmware is linked at the wrong flash address"
     );
     anyhow::ensure!(
-        firmware.data.len() <= platform.flash.size as usize,
+        firmware.data.len() <= mcu.flash.size as usize,
         "firmware is larger than the flash region"
     );
 
     let stack_pointer = u32::from_le_bytes(firmware.data[0..4].try_into().unwrap());
     let reset_handler = u32::from_le_bytes(firmware.data[4..8].try_into().unwrap());
     let reset_address = reset_handler & !1;
-    let stack_valid = (platform.ram.address..=platform.ram.end()).contains(&stack_pointer)
-        && stack_pointer % 8 == 0;
-    let reset_valid = (reset_handler & 1) != 0
-        && (platform.flash.address..platform.flash.end()).contains(&reset_address);
+    let stack_valid =
+        (mcu.ram.address..=mcu.ram.end()).contains(&stack_pointer) && stack_pointer % 8 == 0;
+    let reset_valid =
+        (reset_handler & 1) != 0 && (mcu.flash.address..mcu.flash.end()).contains(&reset_address);
     anyhow::ensure!(
         stack_valid && reset_valid,
-        "firmware vector table is not valid for the ECU's platform"
+        "firmware vector table is not valid for the ECU's MCU"
     );
     Ok(())
 }
@@ -313,7 +313,7 @@ mod tests {
     use ajax_config::types::Region;
     use std::io::Write;
 
-    const PLATFORM: PlatformDefinition = PlatformDefinition {
+    const MCU: McuDefinition = McuDefinition {
         flash: Region {
             address: 0x0801_0000,
             size: 0xF_0000,
@@ -327,7 +327,7 @@ mod tests {
     fn load_hex_bytes(bytes: &[u8]) -> Result<BTreeMap<u32, u8>> {
         let mut file = tempfile::Builder::new().suffix(".hex").tempfile()?;
         file.write_all(bytes)?;
-        load_hex(file.path(), &PLATFORM)
+        load_hex(file.path(), &MCU)
     }
 
     fn load_hex_error(bytes: &[u8]) -> String {
