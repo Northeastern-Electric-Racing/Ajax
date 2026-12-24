@@ -143,9 +143,6 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
                 while let Some(chunk) = read_upload_data(field.chunk()).await? {
                     bytes.extend_from_slice(&chunk);
                 }
-                if !bytes.starts_with(b"\x7fELF") {
-                    return Err(bad_request("file must be an ELF image"));
-                }
                 file = Some(bytes);
             }
             _ => return Err(bad_request("unknown or duplicate multipart field")),

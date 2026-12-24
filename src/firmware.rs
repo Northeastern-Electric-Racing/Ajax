@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const CRC_POLYNOMIAL: u32 = 0x04C1_1DB7;
+const ELF_MAGIC: &[u8] = b"\x7FELF";
 
 /// Loads an image by file extension, or by ELF header if there is none, and validates it.
 pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
@@ -20,7 +21,7 @@ pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
         "bin" => load_bin(file, mcu)?,
         "hex" | "ihex" => create_mapped(mcu, "HEX", read_hex(file, mcu)?)?,
         "elf" | "axf" => return load_elf(&file, mcu),
-        _ if file.starts_with(b"\x7FELF") => return load_elf(&file, mcu),
+        _ if file.starts_with(ELF_MAGIC) => return load_elf(&file, mcu),
         _ => anyhow::bail!(
             "unsupported firmware format; expected .bin, .hex, .ihex, .elf, .axf, or an extensionless ELF binary"
         ),
@@ -126,8 +127,8 @@ fn read_hex(file: Vec<u8>, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
 
 /// Collects the bytes of loadable 32-bit ARM ELF segments by address.
 fn read_elf(elf: &[u8], mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
+    anyhow::ensure!(elf.starts_with(ELF_MAGIC), "file must be an ELF image");
     anyhow::ensure!(elf.len() >= 52, "ELF file is too short");
-    anyhow::ensure!(&elf[0..4] == b"\x7FELF", "invalid ELF magic");
     anyhow::ensure!(elf[4] == 1, "only 32-bit ELF is supported");
     anyhow::ensure!(elf[5] == 1, "only little-endian ELF is supported");
     anyhow::ensure!(u16_le(elf, 18)? == 40, "ELF is not ARM");
