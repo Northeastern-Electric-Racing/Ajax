@@ -26,7 +26,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::{can::SocketCan, config, firmware, flash::FirmwareFlashManager};
 use ajax_config::types::ConfigFile;
 
-const MAX_UPLOAD: usize = 64 * 1024 * 1024;
+const MAX_UPLOAD: usize = 2 * 1024 * 1024;
 /// Longest gap in an upload. The total time is not limited, since the link speed varies.
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long sent progress may go unacknowledged before the client counts as disconnected.
@@ -375,7 +375,7 @@ mod tests {
 
             let (status, body) = send(app(256), upload("app.elf", &"0".repeat(1000))).await;
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(body, "firmware file exceeds the 64 MB upload limit");
+            assert_eq!(body, "firmware file exceeds the 2 MB upload limit");
         });
     }
 }
