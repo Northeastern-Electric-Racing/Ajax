@@ -144,14 +144,12 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
                 while let Some(chunk) = read_upload_data(field.chunk()).await? {
                     bytes.extend_from_slice(&chunk);
                 }
-                let lowercase = filename.to_ascii_lowercase();
-                let is_hex = lowercase.ends_with(".hex") || lowercase.ends_with(".ihex");
-                if !is_hex && !bytes.starts_with(b"\x7fELF") {
-                    return Err(bad_request("file must be an ELF or Intel HEX image"));
+                if !bytes.starts_with(b"\x7fELF") {
+                    return Err(bad_request("file must be an ELF image"));
                 }
                 // Never use the client-supplied filename as a filesystem path.
                 let mut temporary = tempfile::Builder::new()
-                    .suffix(if is_hex { ".hex" } else { ".elf" })
+                    .suffix(".elf")
                     .tempfile()
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 temporary
@@ -352,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_hex_and_reports_upload_errors() {
+    fn reports_upload_errors() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let server = Arc::new(Server {
                 config: config::built_in(),
@@ -366,17 +364,16 @@ mod tests {
                     .with_state(server.clone())
             };
 
-            // Vector table at the flash start: stack 0x20001000, reset handler 0x08010101.
-            let hex = ":020000040801F1\n:080000000010002001010108BD\n:00000001FF";
-            let (status, body) = send(app(MAX_UPLOAD), upload("app.hex", hex)).await;
-            // Parsing passed; only opening the missing CAN interface failed.
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-
-            let (status, body) = send(app(MAX_UPLOAD), upload("app.hex", ":10000000é0")).await;
+            // Accepted as an ELF, then rejected by the firmware loader.
+            let (status, body) = send(app(MAX_UPLOAD), upload("app.elf", "\x7fELF")).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(body, "invalid HEX at line 1: non-ASCII hex characters");
+            assert_eq!(body, "ELF file is too short");
 
-            let (status, body) = send(app(256), upload("app.hex", &"0".repeat(1000))).await;
+            let (status, body) = send(app(MAX_UPLOAD), upload("app.hex", ":00000001FF")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body, "file must be an ELF image");
+
+            let (status, body) = send(app(256), upload("app.elf", &"0".repeat(1000))).await;
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(body, "firmware file exceeds the 64 MB upload limit");
         });
