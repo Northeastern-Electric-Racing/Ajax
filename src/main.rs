@@ -83,8 +83,7 @@ fn run() -> Result<()> {
     let (ecu, mcu) = config::select_ecu(&config_file, ecu_name)?;
     let ecu_display = ecu_name.to_ascii_uppercase();
 
-    let can = SocketCan::open(&interface)
-        .with_context(|| format!("failed to open CAN interface {interface}"))?;
+    let can = SocketCan::open(&interface)?;
     can.filter(ecu.response_can_id()?)?;
     let flash_manager = FirmwareFlashManager::new(
         can,
@@ -99,9 +98,9 @@ fn run() -> Result<()> {
             println!("{ecu_display} bootloader responded");
         }
         Command::Version => {
-            let status = flash_manager.get_status()?;
-            let major = status.version >> 4;
-            let minor = status.version & 0x0F;
+            let version = flash_manager.get_status()?;
+            let major = version >> 4;
+            let minor = version & 0x0F;
             println!("Bootloader version: {major}.{minor}");
         }
         Command::EnterBootloader => {

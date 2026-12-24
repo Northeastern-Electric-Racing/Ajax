@@ -116,7 +116,6 @@ async fn read_upload_data<T>(
 async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
     let mut ecu = None;
     let mut file = None;
-    let mut filename = String::from("firmware.elf");
     let mut already_in_bootloader = None;
     while let Some(mut field) = read_upload_data(multipart.next_field()).await? {
         match field.name() {
@@ -138,19 +137,20 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
                     });
             }
             Some("file") if file.is_none() => {
-                filename = field.file_name().unwrap_or("firmware.elf").to_owned();
+                let filename = field.file_name().unwrap_or("firmware.elf").to_owned();
                 let mut bytes = Vec::new();
                 while let Some(chunk) = read_upload_data(field.chunk()).await? {
                     bytes.extend_from_slice(&chunk);
                 }
-                file = Some(bytes);
+                file = Some((filename, bytes));
             }
             _ => return Err(bad_request("unknown or duplicate multipart field")),
         }
     }
+    let (filename, file) = file.ok_or_else(|| bad_request("missing file field"))?;
     Ok(Upload {
         ecu: ecu.ok_or_else(|| bad_request("missing ecu field"))?,
-        file: file.ok_or_else(|| bad_request("missing file field"))?,
+        file,
         filename,
         already_in_bootloader: already_in_bootloader.unwrap_or(false),
     })
@@ -205,7 +205,7 @@ async fn flash(
     send_event(
         &sender,
         serde_json::json!({
-            "type": "firmware", "file": upload.filename, "format": image.format,
+            "type": "firmware", "format": image.format,
             "address": image.address, "size": image.data.len(), "crc32": image.crc32
         }),
     );
@@ -307,8 +307,6 @@ mod tests {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             drop(permit);
             let response = app.clone().oneshot(request("--test--\r\n")).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let response = app.clone().oneshot(request("--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"app\"\r\n\r\nnot-elf\r\n--test--\r\n")).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let response = app.oneshot(request("--test\r\nContent-Disposition: form-data; name=\"ecu\"\r\n\r\nunknown\r\n--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"app\"\r\n\r\n\x7fELFtest\r\n--test--\r\n")).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);

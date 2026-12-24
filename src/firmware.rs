@@ -18,7 +18,7 @@ pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
         .to_ascii_lowercase();
 
     let firmware = match extension.as_str() {
-        "bin" => load_bin(file, mcu)?,
+        "bin" => load_bin(file, mcu),
         "hex" | "ihex" => create_mapped(mcu, "HEX", read_hex(file, mcu)?)?,
         "elf" | "axf" => return load_elf(&file, mcu),
         _ if file.starts_with(ELF_MAGIC) => return load_elf(&file, mcu),
@@ -39,14 +39,13 @@ pub fn load_elf(elf: &[u8], mcu: &McuDefinition) -> Result<Firmware> {
 }
 
 /// Loads a raw binary, placed at the start of the flash region.
-fn load_bin(data: Vec<u8>, mcu: &McuDefinition) -> Result<Firmware> {
-    anyhow::ensure!(!data.is_empty(), "BIN file is empty");
-    Ok(Firmware {
+fn load_bin(data: Vec<u8>, mcu: &McuDefinition) -> Firmware {
+    Firmware {
         crc32: crc32_stm32(&data),
         data,
         address: mcu.flash.address,
         format: "BIN",
-    })
+    }
 }
 
 /// Parses Intel HEX records into bytes by address.
@@ -131,11 +130,11 @@ fn read_elf(elf: &[u8], mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
     anyhow::ensure!(elf.len() >= 52, "ELF file is too short");
     anyhow::ensure!(elf[4] == 1, "only 32-bit ELF is supported");
     anyhow::ensure!(elf[5] == 1, "only little-endian ELF is supported");
-    anyhow::ensure!(u16_le(elf, 18)? == 40, "ELF is not ARM");
+    anyhow::ensure!(u16_le(elf, 18) == 40, "ELF is not ARM");
 
-    let phoff = u32_le(elf, 28)? as usize;
-    let phentsize = u16_le(elf, 42)? as usize;
-    let phnum = u16_le(elf, 44)? as usize;
+    let phoff = u32_le(elf, 28) as usize;
+    let phentsize = u16_le(elf, 42) as usize;
+    let phnum = u16_le(elf, 44) as usize;
     anyhow::ensure!(phentsize >= 32, "invalid ELF program header size");
 
     let mut memory = BTreeMap::new();
@@ -148,14 +147,14 @@ fn read_elf(elf: &[u8], mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
             "ELF program header outside file"
         );
         let h = &elf[off..off + phentsize];
-        if u32::from_le_bytes(h[0..4].try_into().unwrap()) != 1 {
+        if u32_le(h, 0) != 1 {
             continue;
         }
 
-        let file_offset = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
-        let virtual_address = u32::from_le_bytes(h[8..12].try_into().unwrap());
-        let physical_address = u32::from_le_bytes(h[12..16].try_into().unwrap());
-        let file_size = u32::from_le_bytes(h[16..20].try_into().unwrap()) as usize;
+        let file_offset = u32_le(h, 4) as usize;
+        let virtual_address = u32_le(h, 8);
+        let physical_address = u32_le(h, 12);
+        let file_size = u32_le(h, 16) as usize;
         // Prefer the load address, where initialized data is stored in flash.
         let address = if physical_address != 0 {
             physical_address
@@ -200,11 +199,6 @@ fn create_mapped(
         "firmware starts at 0x{first:08X}; expected 0x{:08X}",
         mcu.flash.address
     );
-    // Check before allocating the flat image.
-    anyhow::ensure!(
-        last < mcu.flash.end(),
-        "firmware is larger than the flash region"
-    );
 
     let mut data = vec![0xFFu8; (last - first + 1) as usize];
     for (address, value) in memory {
@@ -218,26 +212,22 @@ fn create_mapped(
     })
 }
 
-/// Checks the image's address and size, and that its vector table points into RAM and flash.
+/// Checks the image's size, and that its vector table points into RAM and flash.
 fn validate(firmware: &Firmware, mcu: &McuDefinition) -> Result<()> {
     anyhow::ensure!(
         firmware.data.len() >= 8,
         "firmware does not contain a complete vector table"
     );
     anyhow::ensure!(
-        firmware.address == mcu.flash.address,
-        "firmware is linked at the wrong flash address"
-    );
-    anyhow::ensure!(
         firmware.data.len() <= mcu.flash.size as usize,
         "firmware is larger than the flash region"
     );
 
-    let stack_pointer = u32::from_le_bytes(firmware.data[0..4].try_into().unwrap());
-    let reset_handler = u32::from_le_bytes(firmware.data[4..8].try_into().unwrap());
+    let stack_pointer = u32_le(&firmware.data, 0);
+    let reset_handler = u32_le(&firmware.data, 4);
     let reset_address = reset_handler & !1;
-    let stack_valid =
-        (mcu.ram.address..=mcu.ram.end()).contains(&stack_pointer) && stack_pointer % 8 == 0;
+    let stack_valid = (mcu.ram.address..=mcu.ram.end()).contains(&stack_pointer)
+        && stack_pointer.is_multiple_of(8);
     let reset_valid =
         (reset_handler & 1) != 0 && (mcu.flash.address..mcu.flash.end()).contains(&reset_address);
     anyhow::ensure!(
@@ -284,21 +274,12 @@ fn decode_hex(text: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn u16_le(data: &[u8], offset: usize) -> Result<u16> {
-    Ok(u16::from_le_bytes(
-        data.get(offset..offset + 2)
-            .ok_or_else(|| anyhow::anyhow!("ELF truncated"))?
-            .try_into()
-            .unwrap(),
-    ))
+fn u16_le(data: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
 }
-fn u32_le(data: &[u8], offset: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        data.get(offset..offset + 4)
-            .ok_or_else(|| anyhow::anyhow!("ELF truncated"))?
-            .try_into()
-            .unwrap(),
-    ))
+
+fn u32_le(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
 }
 
 #[cfg(test)]

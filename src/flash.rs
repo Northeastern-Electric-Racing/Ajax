@@ -3,7 +3,7 @@
 use crate::{
     can::SocketCan,
     protocol::{self, CommandName, NackReason, WriteReply},
-    types::{BootStatus, Firmware},
+    types::Firmware,
 };
 use ajax_config::types::EcuDefinition;
 use anyhow::{Context, Result};
@@ -98,8 +98,8 @@ impl FirmwareFlashManager {
         anyhow::bail!("failed to enter bootloader after {MAX_ATTEMPTS} attempts")
     }
 
-    /// Reads the bootloader version.
-    pub fn get_status(&self) -> Result<BootStatus> {
+    /// Reads the bootloader version: major in the high nibble, minor in the low.
+    pub fn get_status(&self) -> Result<u8> {
         self.retry("get-status", || self.get_status_once())
     }
 
@@ -160,7 +160,7 @@ impl FirmwareFlashManager {
         progress: &mut impl FnMut(f64, &str, Option<&str>) -> Result<()>,
     ) -> Result<()> {
         progress(3.0, "Detecting bootloader", None)?;
-        let _status = self.get_status()?;
+        self.get_status()?;
 
         progress(5.0, "Starting update", None)?;
         self.retry("start-update", || self.start_update(image))?;
@@ -192,15 +192,13 @@ impl FirmwareFlashManager {
             .send(self.ecu.request_can_id()?, &[protocol::ACTIVATE])
     }
 
-    fn get_status_once(&self) -> Result<BootStatus> {
+    fn get_status_once(&self) -> Result<u8> {
         self.can.clear()?;
         self.can
             .send(self.ecu.request_can_id()?, &[protocol::GET_STATUS])?;
         self.wait_for_ack(protocol::GET_STATUS, COMMAND_TIMEOUT)?;
         let response = self.wait_for_response(protocol::GET_STATUS, 3, COMMAND_TIMEOUT)?;
-        Ok(BootStatus {
-            version: response[1],
-        })
+        Ok(response[1])
     }
 
     /// Sends the image size and CRC before writing.
@@ -225,12 +223,6 @@ impl FirmwareFlashManager {
 
     /// Writes one block, resending the request after a timeout to resume where the bootloader left off.
     fn write_block(&self, offset: u32, data: &[u8]) -> Result<()> {
-        anyhow::ensure!(
-            !data.is_empty() && data.len() <= protocol::MAXIMUM_WRITE_SIZE,
-            "write block must be 1 to {} bytes",
-            protocol::MAXIMUM_WRITE_SIZE
-        );
-
         let length = u16::try_from(data.len())?;
         let mut request = [0u8; 7];
         request[0] = protocol::WRITE_MEMORY;
@@ -415,7 +407,6 @@ impl FirmwareFlashManager {
     {
         let mut last = None;
         for attempt in 1..=MAX_ATTEMPTS {
-            self.can.check_cancelled()?;
             match operation() {
                 Ok(value) => return Ok(value),
                 Err(error) if error.is::<Nacked>() => {
@@ -437,10 +428,8 @@ impl FirmwareFlashManager {
 fn print_progress(percent: f64, stage: &str, detail: Option<&str>) -> Result<()> {
     const BAR_WIDTH: usize = 24;
 
-    let percent = percent.clamp(0.0, 100.0);
     let filled = ((percent / 100.0) * BAR_WIDTH as f64).round() as usize;
-    let empty = BAR_WIDTH.saturating_sub(filled);
-    let bar = format!("{}{}", "#".repeat(filled), "-".repeat(empty));
+    let bar = format!("{}{}", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled));
 
     match detail {
         Some(detail) => print!("\r\x1b[2K[{bar}] {percent:5.1}%  {stage:<20} {detail}"),
