@@ -123,7 +123,8 @@ impl FirmwareFlashManager {
 
     /// Flashes the image, reporting each step's percent, stage, and detail to `progress`.
     ///
-    /// The image is only activated once the bootloader's CRC matches.
+    /// The image is only activated once the bootloader's CRC matches. If the flash fails in the
+    /// bootloader before then, the ECU's old application is started again.
     pub fn flash_with_progress(
         &self,
         image: &Firmware,
@@ -132,9 +133,38 @@ impl FirmwareFlashManager {
     ) -> Result<()> {
         if !already_in_bootloader {
             progress(1.0, "Entering bootloader", None)?;
+            // Finish entering even if cancelled, to know whether the ECU left its application.
+            self.can.ignore_cancellation(true);
             self.request_bootloader()?;
+            self.can.ignore_cancellation(false);
         }
 
+        let result = self.flash_until_activation(image, &mut progress);
+        // The ECU must not be left in the bootloader or mid-activation, even if cancelled.
+        self.can.ignore_cancellation(true);
+
+        if let Err(error) = result {
+            return Err(match self.start_application() {
+                Ok(()) => anyhow::anyhow!("{error:#}; old application started"),
+                Err(start_error) => {
+                    eprintln!("could not start old application: {start_error:#}");
+                    anyhow::anyhow!("{error:#}; old application could not be started")
+                }
+            });
+        }
+
+        self.wait_ack(protocol::ACTIVATE, COMMAND_TIMEOUT)
+            .context("activation not confirmed; the new firmware may be active")?;
+        progress(100.0, "Complete", None)
+    }
+
+    /// Runs every bootloader step up to and including sending ACTIVATE; an error means it was
+    /// not sent.
+    fn flash_until_activation(
+        &self,
+        image: &Firmware,
+        progress: &mut impl FnMut(f64, &str, Option<&str>) -> Result<()>,
+    ) -> Result<()> {
         progress(3.0, "Detecting bootloader", None)?;
         let _status = self.get_status()?;
 
@@ -163,10 +193,9 @@ impl FirmwareFlashManager {
         );
 
         progress(97.0, "Activating image", None)?;
-        self.activate()?;
-
-        progress(100.0, "Complete", None)?;
-        Ok(())
+        self.can.clear()?;
+        self.can
+            .send(self.ecu.request_can_id()?, &[protocol::ACTIVATE])
     }
 
     fn get_status_once(&self) -> Result<BootStatus> {
@@ -322,10 +351,6 @@ impl FirmwareFlashManager {
         self.wait_ack(protocol::COMPUTE_CRC, COMMAND_TIMEOUT)?;
         let response = self.wait_response(protocol::COMPUTE_CRC, 5, COMMAND_TIMEOUT)?;
         Ok(u32::from_be_bytes(response.data[1..5].try_into().unwrap()))
-    }
-
-    fn activate(&self) -> Result<()> {
-        self.send_command_wait_ack(&[protocol::ACTIVATE], protocol::ACTIVATE, COMMAND_TIMEOUT)
     }
 
     fn send_command_wait_ack(&self, request: &[u8], command: u8, timeout: Duration) -> Result<()> {

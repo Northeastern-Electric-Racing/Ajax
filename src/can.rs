@@ -7,6 +7,7 @@ use socketcan::{
     id::{CAN_EFF_FLAG, CAN_EFF_MASK, CAN_RTR_FLAG, CAN_SFF_MASK, id_to_canid_t},
 };
 use std::{
+    cell::Cell,
     io,
     time::{Duration, Instant},
 };
@@ -24,6 +25,7 @@ pub struct CanFrame {
 pub struct SocketCan {
     socket: RawCanSocket,
     cancelled: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    ignore_cancellation: Cell<bool>,
 }
 
 impl SocketCan {
@@ -35,6 +37,7 @@ impl SocketCan {
         Ok(Self {
             socket,
             cancelled: None,
+            ignore_cancellation: Cell::new(false),
         })
     }
 
@@ -61,10 +64,16 @@ impl SocketCan {
         Ok(self)
     }
 
+    /// Sets whether CAN operations continue after a cancellation, for steps that must finish.
+    pub fn ignore_cancellation(&self, ignore: bool) {
+        self.ignore_cancellation.set(ignore);
+    }
+
     /// Returns an error if the flash was cancelled.
     pub fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.cancelled.as_ref().is_some_and(|cancelled| cancelled()),
+            self.ignore_cancellation.get()
+                || !self.cancelled.as_ref().is_some_and(|cancelled| cancelled()),
             "Flash cancelled: client disconnected"
         );
         Ok(())
