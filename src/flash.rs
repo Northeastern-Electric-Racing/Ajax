@@ -1,7 +1,7 @@
 //! Flashes an ECU over CAN: enter the bootloader, write the image, check its CRC, and activate it.
 
 use crate::{
-    can::{CanFrame, SocketCan},
+    can::SocketCan,
     protocol::{self, CommandName, NackReason, WriteReply},
     types::{BootStatus, Firmware},
 };
@@ -23,12 +23,6 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 const BOOT_DELAY: Duration = Duration::from_millis(750);
 const MAX_ATTEMPTS: usize = 3;
 const MAX_WRITE_ATTEMPTS: usize = 3;
-
-enum AckStatus {
-    Ack,
-    Nack(NackReason),
-    Timeout,
-}
 
 /// A NACKed command; retrying gets the same answer.
 #[derive(Debug)]
@@ -153,7 +147,7 @@ impl FirmwareFlashManager {
             });
         }
 
-        self.wait_ack(protocol::ACTIVATE, COMMAND_TIMEOUT)
+        self.wait_for_ack(protocol::ACTIVATE, COMMAND_TIMEOUT)
             .context("activation not confirmed; the new firmware may be active")?;
         progress(100.0, "Complete", None)
     }
@@ -202,10 +196,10 @@ impl FirmwareFlashManager {
         self.can.clear()?;
         self.can
             .send(self.ecu.request_can_id()?, &[protocol::GET_STATUS])?;
-        self.wait_ack(protocol::GET_STATUS, COMMAND_TIMEOUT)?;
-        let response = self.wait_response(protocol::GET_STATUS, 3, COMMAND_TIMEOUT)?;
+        self.wait_for_ack(protocol::GET_STATUS, COMMAND_TIMEOUT)?;
+        let response = self.wait_for_response(protocol::GET_STATUS, 3, COMMAND_TIMEOUT)?;
         Ok(BootStatus {
-            version: response.data[1],
+            version: response[1],
         })
     }
 
@@ -281,9 +275,7 @@ impl FirmwareFlashManager {
         self.can.send(self.ecu.request_can_id()?, request)?;
         *stalled_attempts += 1;
 
-        let reply = self.wait_write_reply(WRITE_REPLY_TIMEOUT, |reply| {
-            matches!(reply, WriteReply::Ready { .. } | WriteReply::Written)
-        })?;
+        let reply = self.wait_for_write_reply()?;
         let (first, window) = match reply {
             Some(WriteReply::Written) => return Ok(true),
             Some(WriteReply::Ready { next, window }) => (usize::from(next), window),
@@ -316,9 +308,7 @@ impl FirmwareFlashManager {
             }
 
             // Ready names the next frame after a full window or a gap; Written ends the block.
-            let reply = self.wait_write_reply(WRITE_REPLY_TIMEOUT, |reply| {
-                matches!(reply, WriteReply::Ready { .. } | WriteReply::Written)
-            })?;
+            let reply = self.wait_for_write_reply()?;
             match reply {
                 Some(WriteReply::Written) => return Ok(true),
                 Some(WriteReply::Ready { next: resume, .. })
@@ -348,110 +338,74 @@ impl FirmwareFlashManager {
         self.can.clear()?;
         self.can
             .send(self.ecu.request_can_id()?, &[protocol::COMPUTE_CRC])?;
-        self.wait_ack(protocol::COMPUTE_CRC, COMMAND_TIMEOUT)?;
-        let response = self.wait_response(protocol::COMPUTE_CRC, 5, COMMAND_TIMEOUT)?;
-        Ok(u32::from_be_bytes(response.data[1..5].try_into().unwrap()))
+        self.wait_for_ack(protocol::COMPUTE_CRC, COMMAND_TIMEOUT)?;
+        let response = self.wait_for_response(protocol::COMPUTE_CRC, 5, COMMAND_TIMEOUT)?;
+        Ok(u32::from_be_bytes(response[1..5].try_into().unwrap()))
     }
 
     fn send_command_wait_ack(&self, request: &[u8], command: u8, timeout: Duration) -> Result<()> {
         self.can.clear()?;
         self.can.send(self.ecu.request_can_id()?, request)?;
-        self.wait_ack(command, timeout)
+        self.wait_for_ack(command, timeout)
     }
 
-    /// Waits for a WRITE_MEMORY reply that `wanted` accepts; a NACK aborts the flash.
-    fn wait_write_reply(
-        &self,
-        timeout: Duration,
-        wanted: impl Fn(WriteReply) -> bool,
-    ) -> Result<Option<WriteReply>> {
-        let response_id = self.ecu.response_can_id()?;
-        let deadline = Instant::now() + timeout;
-
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-
-            let Some(frame) = self.can.receive(remaining)? else {
-                break;
-            };
-            if frame.id != response_id {
-                continue;
+    /// Waits for a WRITE_MEMORY reply; a NACK aborts the flash.
+    fn wait_for_write_reply(&self) -> Result<Option<WriteReply>> {
+        match self.wait_for_reply(WRITE_REPLY_TIMEOUT, protocol::parse_write_reply)? {
+            Some(WriteReply::Nacked(reason)) => Err(Nacked {
+                command: protocol::WRITE_MEMORY,
+                reason,
             }
-
-            match protocol::parse_write_reply(&frame.data) {
-                Some(WriteReply::Nacked(reason)) => {
-                    return Err(Nacked {
-                        command: protocol::WRITE_MEMORY,
-                        reason,
-                    }
-                    .into());
-                }
-                Some(reply) if wanted(reply) => return Ok(Some(reply)),
-                _ => {}
-            }
-        }
-
-        Ok(None)
-    }
-
-    fn wait_ack(&self, command: u8, timeout: Duration) -> Result<()> {
-        match self.wait_ack_status(command, timeout)? {
-            AckStatus::Ack => Ok(()),
-            AckStatus::Nack(reason) => Err(Nacked { command, reason }.into()),
-            AckStatus::Timeout => {
-                anyhow::bail!("timed out waiting for ACK to {}", CommandName(command))
-            }
+            .into()),
+            reply => Ok(reply),
         }
     }
 
-    /// Waits for an ACK or NACK to `command`.
-    fn wait_ack_status(&self, command: u8, timeout: Duration) -> Result<AckStatus> {
-        let response_id = self.ecu.response_can_id()?;
-        let deadline = Instant::now() + timeout;
-
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-
-            let Some(frame) = self.can.receive(remaining)? else {
-                break;
-            };
-
-            if frame.id != response_id {
-                continue;
-            }
-
-            match protocol::parse_ack(&frame.data, command) {
-                Some(Ok(())) => return Ok(AckStatus::Ack),
-                Some(Err(reason)) => return Ok(AckStatus::Nack(reason)),
-                None => {}
-            }
+    /// Waits for an ACK to `command`; a NACK is an error.
+    fn wait_for_ack(&self, command: u8, timeout: Duration) -> Result<()> {
+        match self.wait_for_reply(timeout, |data| protocol::parse_ack(data, command))? {
+            Some(Ok(())) => Ok(()),
+            Some(Err(reason)) => Err(Nacked { command, reason }.into()),
+            None => anyhow::bail!("timed out waiting for ACK to {}", CommandName(command)),
         }
-
-        Ok(AckStatus::Timeout)
     }
 
     /// Waits for the reply to `command` with at least `minimum_length` bytes.
-    fn wait_response(
+    fn wait_for_response(
         &self,
         command: u8,
         minimum_length: usize,
         timeout: Duration,
-    ) -> Result<CanFrame> {
+    ) -> Result<Vec<u8>> {
+        self.wait_for_reply(timeout, |data| {
+            (data.len() >= minimum_length && data[0] == command).then(|| data.to_vec())
+        })?
+        .with_context(|| format!("timed out waiting for response to {}", CommandName(command)))
+    }
+
+    /// Waits for a frame from the ECU that `parse` accepts; `None` if none arrives.
+    fn wait_for_reply<T>(
+        &self,
+        timeout: Duration,
+        parse: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<Option<T>> {
         let response_id = self.ecu.response_can_id()?;
         let deadline = Instant::now() + timeout;
+
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let Some(frame) = self.can.receive(remaining)? else {
                 break;
             };
-            if frame.id == response_id
-                && frame.data.len() >= minimum_length
-                && frame.data[0] == command
-            {
-                return Ok(frame);
+            if frame.id != response_id {
+                continue;
+            }
+            if let Some(reply) = parse(&frame.data) {
+                return Ok(Some(reply));
             }
         }
-        anyhow::bail!("timed out waiting for response to {}", CommandName(command))
+
+        Ok(None)
     }
 
     /// Runs `operation` up to `MAX_ATTEMPTS` times, returning the last error; a NACK stops at once.
