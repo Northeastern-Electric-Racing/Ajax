@@ -17,7 +17,6 @@ socketcan = "3.6.2"
 
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
-tempfile = "3"
 socket2 = { version = "0.6", features = ["all"] }
 
 [build-dependencies]

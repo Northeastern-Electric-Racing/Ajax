@@ -3,7 +3,6 @@
 use std::{
     convert::Infallible,
     future::Future,
-    io::Write,
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
@@ -81,7 +80,7 @@ async fn status(State(server): State<Arc<Server>>) -> &'static str {
 
 struct Upload {
     ecu: String,
-    file: tempfile::NamedTempFile,
+    file: Vec<u8>,
     filename: String,
     already_in_bootloader: bool,
 }
@@ -147,15 +146,7 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
                 if !bytes.starts_with(b"\x7fELF") {
                     return Err(bad_request("file must be an ELF image"));
                 }
-                // Never use the client-supplied filename as a filesystem path.
-                let mut temporary = tempfile::Builder::new()
-                    .suffix(".elf")
-                    .tempfile()
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                temporary
-                    .write_all(&bytes)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                file = Some(temporary);
+                file = Some(bytes);
             }
             _ => return Err(bad_request("unknown or duplicate multipart field")),
         }
@@ -185,7 +176,7 @@ async fn flash(
     let interface = server.interface.clone();
     let response_id = ecu.response_can_id().map_err(bad_request)?;
     let (image, can, permit) = tokio::task::spawn_blocking(move || {
-        let image = firmware::load(upload.file.path(), &mcu).map_err(bad_request)?;
+        let image = firmware::load_elf(&upload.file, &mcu).map_err(bad_request)?;
         let can = SocketCan::open(&interface).map_err(|e| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
