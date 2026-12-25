@@ -20,6 +20,7 @@ const WRITE_REPLY_TIMEOUT: Duration = Duration::from_millis(100);
 /// Wait for START_UPDATE, which erases the image's sectors.
 const ERASE_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Time for the ECU to reset into the bootloader before checking that it responds.
 const BOOT_DELAY: Duration = Duration::from_millis(750);
 const MAX_ATTEMPTS: usize = 3;
 const MAX_WRITE_ATTEMPTS: usize = 3;

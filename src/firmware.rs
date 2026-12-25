@@ -134,6 +134,7 @@ fn read_hex(file: Vec<u8>, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
                 anyhow::ensure!(payload.len() == 2, "invalid extended linear record");
                 address_base = (u16::from_be_bytes([payload[0], payload[1]]) as u32) << 16;
             }
+            // Start addresses are not part of the image.
             HEX_SEGMENT_START | HEX_LINEAR_START => {}
             other => anyhow::bail!("unsupported HEX record type 0x{other:02X}"),
         }
@@ -246,6 +247,7 @@ fn validate(firmware: &Firmware, mcu: &McuDefinition) -> Result<()> {
 
     let stack_pointer = u32_le(&firmware.data, 0);
     let reset_handler = u32_le(&firmware.data, 4);
+    // The lowest bit marks Thumb code and is not part of the address.
     let reset_address = reset_handler & !1;
     let stack_valid = (mcu.ram.address..=mcu.ram.end()).contains(&stack_pointer)
         && stack_pointer.is_multiple_of(8);
