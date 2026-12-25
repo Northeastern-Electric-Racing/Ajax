@@ -69,6 +69,7 @@ fn run() -> Result<()> {
     let config_file = config::built_in();
     let interface = cli.interface;
     let command = cli.command;
+
     if let Command::Serve { port } = command {
         anyhow::ensure!(
             cli.ecu.is_none(),
@@ -76,6 +77,7 @@ fn run() -> Result<()> {
         );
         return server::run(config_file, interface, port);
     }
+
     let ecu_name = cli
         .ecu
         .as_deref()

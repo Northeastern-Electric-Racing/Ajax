@@ -25,6 +25,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::{can::SocketCan, config, firmware, flash::FirmwareFlashManager};
 use ajax_config::types::ConfigFile;
 
+/// Maximum ELF file size the server accepts.
 const MAX_UPLOAD: usize = 2 * 1024 * 1024;
 /// Longest gap in an upload. The total time is not limited, since the link speed varies.
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,14 +48,17 @@ pub fn run(config: ConfigFile, interface: String, port: u16) -> Result<()> {
             interface,
             operation: Arc::new(Semaphore::new(1)),
         });
+
         let app = Router::new()
             .route("/flash", post(flash))
             .route("/status", get(status))
             .layer(DefaultBodyLimit::max(MAX_UPLOAD))
             .with_state(state);
+
         let listener =
             tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await?;
         println!("Ajax listening on http://{}", listener.local_addr()?);
+
         // Close connections that drop silently, which cancels their flash.
         let listener = listener.tap_io(|stream| {
             if let Err(error) =
@@ -63,6 +67,7 @@ pub fn run(config: ConfigFile, interface: String, port: u16) -> Result<()> {
                 eprintln!("cannot detect silent disconnects: {error}");
             }
         });
+
         axum::serve(listener, app)
             .await
             .context("HTTP server failed")
@@ -117,6 +122,7 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
     let mut ecu = None;
     let mut file = None;
     let mut already_in_bootloader = None;
+
     while let Some(mut field) = read_upload_data(multipart.next_field()).await? {
         match field.name() {
             Some("ecu") if ecu.is_none() => {
@@ -147,6 +153,7 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
             _ => return Err(bad_request("unknown or duplicate multipart field")),
         }
     }
+
     let (filename, file) = file.ok_or_else(|| bad_request("missing file field"))?;
     Ok(Upload {
         ecu: ecu.ok_or_else(|| bad_request("missing ecu field"))?,
@@ -166,6 +173,7 @@ async fn flash(
         .clone()
         .try_acquire_owned()
         .map_err(|_| (StatusCode::CONFLICT, "CAN interface is busy".to_owned()))?;
+
     let upload = read_upload(multipart).await?;
     let (ecu, mcu) = config::select_ecu(&server.config, &upload.ecu).map_err(bad_request)?;
 
@@ -193,6 +201,7 @@ async fn flash(
 
     let (sender, receiver) = mpsc::unbounded_channel();
     let progress_sender = sender.clone();
+
     let name = upload.ecu.to_ascii_uppercase();
     println!(
         "{name} firmware update request received: file={:?}, format={}, address=0x{:08X}, size={} bytes, CRC32=0x{:08X}",
@@ -209,6 +218,7 @@ async fn flash(
             "address": image.address, "size": image.data.len(), "crc32": image.crc32
         }),
     );
+
     // Keep CAN ownership until the worker stops, including on client disconnect.
     let boot_request_data = server.config.application_boot_request_data.clone();
     let worker = tokio::task::spawn_blocking(move || {
@@ -229,6 +239,7 @@ async fn flash(
             },
         )
     });
+
     tokio::spawn(async move {
         let result = match worker.await {
             Ok(result) => result,
@@ -252,6 +263,7 @@ async fn flash(
             }
         }
     });
+
     Ok((
         [
             ("content-type", "application/x-ndjson"),

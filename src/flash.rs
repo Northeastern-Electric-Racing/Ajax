@@ -1,7 +1,7 @@
 //! Flashes an ECU over CAN: enter the bootloader, write the image, check its CRC, and activate it.
 
 use crate::{
-    can::SocketCan,
+    can::{CANCEL_POLL_INTERVAL, SocketCan},
     protocol::{self, CommandName, NackReason, WriteReply},
     types::Firmware,
 };
@@ -64,7 +64,7 @@ impl FirmwareFlashManager {
             if remaining.is_zero() {
                 return Ok(());
             }
-            thread::sleep(remaining.min(Duration::from_millis(50)));
+            thread::sleep(remaining.min(CANCEL_POLL_INTERVAL));
         }
     }
 
@@ -204,7 +204,7 @@ impl FirmwareFlashManager {
     /// Sends the image size and CRC before writing.
     fn start_update(&self, image: &Firmware) -> Result<()> {
         anyhow::ensure!(
-            image.data.len() <= 0xFF_FFFF,
+            image.data.len() <= protocol::MAXIMUM_IMAGE_SIZE,
             "image size exceeds bootloader protocol limit"
         );
         let len = image.data.len() as u32;

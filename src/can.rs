@@ -12,7 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often to check for a cancelled flash while waiting.
+pub const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Maximum time a CAN write may block during a server flash.
+const WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// A received classical CAN data frame.
 #[derive(Debug, Clone)]
@@ -59,7 +62,7 @@ impl SocketCan {
         cancelled: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
         // Bound a blocked write so cancellation can release the CAN interface.
-        self.socket.set_write_timeout(CANCEL_POLL_INTERVAL)?;
+        self.socket.set_write_timeout(WRITE_TIMEOUT)?;
         self.cancelled = Some(Box::new(cancelled));
         Ok(self)
     }

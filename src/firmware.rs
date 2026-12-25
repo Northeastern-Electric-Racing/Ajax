@@ -6,7 +6,25 @@ use anyhow::{Context, Result};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const CRC_POLYNOMIAL: u32 = 0x04C1_1DB7;
+
+// Values from the ELF format.
 const ELF_MAGIC: &[u8] = b"\x7FELF";
+const ELFCLASS32: u8 = 1;
+const ELFDATA2LSB: u8 = 1;
+const EM_ARM: u16 = 40;
+const PT_LOAD: u32 = 1;
+const ELF_HEADER_SIZE: usize = 52;
+const PROGRAM_HEADER_SIZE: usize = 32;
+
+// Values from the Intel HEX format.
+const HEX_DATA: u8 = 0x00;
+const HEX_END_OF_FILE: u8 = 0x01;
+const HEX_SEGMENT_ADDRESS: u8 = 0x02;
+const HEX_SEGMENT_START: u8 = 0x03;
+const HEX_LINEAR_ADDRESS: u8 = 0x04;
+const HEX_LINEAR_START: u8 = 0x05;
+/// Bytes in a record besides its data: length, address, type, and checksum.
+const HEX_RECORD_OVERHEAD: usize = 5;
 
 /// Loads an image by file extension, or by ELF header if there is none, and validates it.
 pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
@@ -70,13 +88,13 @@ fn read_hex(file: Vec<u8>, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
         let raw = decode_hex(&line[1..])
             .with_context(|| format!("invalid HEX at line {}", line_index + 1))?;
         anyhow::ensure!(
-            raw.len() >= 5,
+            raw.len() >= HEX_RECORD_OVERHEAD,
             "HEX record too short at line {}",
             line_index + 1
         );
         let length = raw[0] as usize;
         anyhow::ensure!(
-            raw.len() == length + 5,
+            raw.len() == length + HEX_RECORD_OVERHEAD,
             "HEX length mismatch at line {}",
             line_index + 1
         );
@@ -92,7 +110,7 @@ fn read_hex(file: Vec<u8>, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
         let payload = &raw[4..4 + length];
 
         match record_type {
-            0x00 => {
+            HEX_DATA => {
                 let address = address_base + offset;
                 // Check before storing the data, so a large file cannot use up memory.
                 anyhow::ensure!(
@@ -104,19 +122,19 @@ fn read_hex(file: Vec<u8>, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
                     insert_byte(&mut memory, address + i as u32, *value)?;
                 }
             }
-            0x01 => {
+            HEX_END_OF_FILE => {
                 has_end_record = true;
                 break;
             }
-            0x02 => {
+            HEX_SEGMENT_ADDRESS => {
                 anyhow::ensure!(payload.len() == 2, "invalid extended segment record");
                 address_base = (u16::from_be_bytes([payload[0], payload[1]]) as u32) << 4;
             }
-            0x04 => {
+            HEX_LINEAR_ADDRESS => {
                 anyhow::ensure!(payload.len() == 2, "invalid extended linear record");
                 address_base = (u16::from_be_bytes([payload[0], payload[1]]) as u32) << 16;
             }
-            0x03 | 0x05 => {}
+            HEX_SEGMENT_START | HEX_LINEAR_START => {}
             other => anyhow::bail!("unsupported HEX record type 0x{other:02X}"),
         }
     }
@@ -127,15 +145,18 @@ fn read_hex(file: Vec<u8>, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
 /// Collects the bytes of loadable 32-bit ARM ELF segments by address.
 fn read_elf(elf: &[u8], mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
     anyhow::ensure!(elf.starts_with(ELF_MAGIC), "file must be an ELF image");
-    anyhow::ensure!(elf.len() >= 52, "ELF file is too short");
-    anyhow::ensure!(elf[4] == 1, "only 32-bit ELF is supported");
-    anyhow::ensure!(elf[5] == 1, "only little-endian ELF is supported");
-    anyhow::ensure!(u16_le(elf, 18) == 40, "ELF is not ARM");
+    anyhow::ensure!(elf.len() >= ELF_HEADER_SIZE, "ELF file is too short");
+    anyhow::ensure!(elf[4] == ELFCLASS32, "only 32-bit ELF is supported");
+    anyhow::ensure!(elf[5] == ELFDATA2LSB, "only little-endian ELF is supported");
+    anyhow::ensure!(u16_le(elf, 18) == EM_ARM, "ELF is not ARM");
 
     let phoff = u32_le(elf, 28) as usize;
     let phentsize = u16_le(elf, 42) as usize;
     let phnum = u16_le(elf, 44) as usize;
-    anyhow::ensure!(phentsize >= 32, "invalid ELF program header size");
+    anyhow::ensure!(
+        phentsize >= PROGRAM_HEADER_SIZE,
+        "invalid ELF program header size"
+    );
 
     let mut memory = BTreeMap::new();
     for index in 0..phnum {
@@ -147,7 +168,7 @@ fn read_elf(elf: &[u8], mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
             "ELF program header outside file"
         );
         let h = &elf[off..off + phentsize];
-        if u32_le(h, 0) != 1 {
+        if u32_le(h, 0) != PT_LOAD {
             continue;
         }
 

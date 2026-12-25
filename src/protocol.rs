@@ -13,6 +13,8 @@ pub const COMPUTE_CRC: u8 = 0xA5;
 pub const ACTIVATE: u8 = 0xA6;
 pub const START_APP: u8 = 0xA7;
 
+/// Largest image size START_UPDATE can send, in its 3 size bytes.
+pub const MAXIMUM_IMAGE_SIZE: usize = 0xFF_FFFF;
 /// Largest block written by one WRITE_MEMORY request.
 pub const MAXIMUM_WRITE_SIZE: usize = 256;
 /// Image bytes in each data packet, after its sequence byte.
