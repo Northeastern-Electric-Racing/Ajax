@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use can::SocketCan;
 use clap::{Parser, Subcommand};
 use flash::FirmwareFlashManager;
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -122,9 +122,12 @@ fn run() -> Result<()> {
             println!("Firmware: {}", file.display());
             println!("Format:   {}", image.format);
             println!("Address:  0x{:08X}", image.address);
-            println!("Size:     {} bytes", image.data.len());
+            println!("Size:     {:.1} KiB", image.data.len() as f64 / 1024.0);
             println!("CRC32:    0x{:08X}", image.crc32);
+            let started = Instant::now();
             flash_manager.flash(&image, already_in_bootloader)?;
+            println!("{ecu_display} firmware verified and activation acknowledged");
+            println!("Total time: {:.1} s", started.elapsed().as_secs_f64());
         }
     }
     Ok(())

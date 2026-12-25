@@ -228,7 +228,8 @@ async fn flash(
         FirmwareFlashManager::new(can, ecu, boot_request_data).flash_with_progress(
             &image,
             upload.already_in_bootloader,
-            |percent, stage, detail| {
+            |percent, stage, written| {
+                let detail = written.map(|written| format!("{written}/{} bytes", image.data.len()));
                 send_event(
                     &progress_sender,
                     serde_json::json!({

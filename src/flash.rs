@@ -111,12 +111,20 @@ impl FirmwareFlashManager {
 
     /// Flashes the image, drawing progress on the terminal.
     pub fn flash(&self, image: &Firmware, already_in_bootloader: bool) -> Result<()> {
-        self.flash_with_progress(image, already_in_bootloader, print_progress)?;
+        // Time and bytes written at the first programming update, for the flash rate.
+        let mut programming = None;
+        self.flash_with_progress(image, already_in_bootloader, |percent, stage, written| {
+            let detail = written.map(|written| {
+                let (start, first) = *programming.get_or_insert((Instant::now(), written));
+                describe_programming(start, first, written, image.data.len())
+            });
+            print_progress(percent, stage, &detail.unwrap_or_default())
+        })?;
         println!();
         Ok(())
     }
 
-    /// Flashes the image, reporting each step's percent, stage, and detail to `progress`.
+    /// Flashes the image, reporting each step's percent, stage, and bytes written to `progress`.
     ///
     /// The image is only activated once the bootloader's CRC matches. If the flash fails in the
     /// bootloader before then, the ECU's old application is started again.
@@ -124,7 +132,7 @@ impl FirmwareFlashManager {
         &self,
         image: &Firmware,
         already_in_bootloader: bool,
-        mut progress: impl FnMut(f64, &str, Option<&str>) -> Result<()>,
+        mut progress: impl FnMut(f64, &str, Option<usize>) -> Result<()>,
     ) -> Result<()> {
         if !already_in_bootloader {
             progress(1.0, "Entering bootloader", None)?;
@@ -158,7 +166,7 @@ impl FirmwareFlashManager {
     fn flash_until_activation(
         &self,
         image: &Firmware,
-        progress: &mut impl FnMut(f64, &str, Option<&str>) -> Result<()>,
+        progress: &mut impl FnMut(f64, &str, Option<usize>) -> Result<()>,
     ) -> Result<()> {
         progress(3.0, "Detecting bootloader", None)?;
         self.get_status()?;
@@ -175,8 +183,7 @@ impl FirmwareFlashManager {
             completed += length;
 
             let percent = 8.0 + 84.0 * completed as f64 / image.data.len() as f64;
-            let detail = format!("{completed}/{} bytes", image.data.len());
-            progress(percent, "Programming", Some(&detail))?;
+            progress(percent, "Programming", Some(completed))?;
         }
 
         progress(92.0, "Verifying CRC", None)?;
@@ -425,17 +432,29 @@ impl FirmwareFlashManager {
     }
 }
 
+/// Describes the bytes written, with the flash rate and time left once known.
+fn describe_programming(start: Instant, first: usize, written: usize, total: usize) -> String {
+    let detail = format!(
+        "{:.1}/{:.1} KiB",
+        written as f64 / 1024.0,
+        total as f64 / 1024.0
+    );
+    if written == first {
+        return detail;
+    }
+    let rate = (written - first) as f64 / start.elapsed().as_secs_f64();
+    let eta = (total - written) as f64 / rate;
+    format!("{detail}  {:.1} KiB/s  ETA {eta:.0} s", rate / 1024.0)
+}
+
 /// Draws a progress bar.
-fn print_progress(percent: f64, stage: &str, detail: Option<&str>) -> Result<()> {
+fn print_progress(percent: f64, stage: &str, detail: &str) -> Result<()> {
     const BAR_WIDTH: usize = 24;
 
     let filled = ((percent / 100.0) * BAR_WIDTH as f64).round() as usize;
     let bar = format!("{}{}", "#".repeat(filled), "-".repeat(BAR_WIDTH - filled));
 
-    match detail {
-        Some(detail) => print!("\r\x1b[2K[{bar}] {percent:5.1}%  {stage:<20} {detail}"),
-        None => print!("\r\x1b[2K[{bar}] {percent:5.1}%  {stage}"),
-    }
+    print!("\r\x1b[2K[{bar}] {percent:5.1}%  {stage}  {detail}");
     io::stdout()
         .flush()
         .context("failed to update progress display")?;
