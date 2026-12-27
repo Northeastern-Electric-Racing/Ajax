@@ -25,7 +25,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::{can::SocketCan, config, firmware, flash::FirmwareFlashManager};
 use ajax_config::types::ConfigFile;
 
-/// Maximum ELF file size the server accepts.
+/// Maximum BIN file size the server accepts.
 const MAX_UPLOAD: usize = 2 * 1024 * 1024;
 /// Longest gap in an upload. The total time is not limited, since the link speed varies.
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -85,6 +85,7 @@ async fn status(State(server): State<Arc<Server>>) -> &'static str {
 
 struct Upload {
     ecu: String,
+    address: u32,
     file: Vec<u8>,
     filename: String,
     already_in_bootloader: bool,
@@ -117,9 +118,10 @@ async fn read_upload_data<T>(
         .map_err(multipart_error)
 }
 
-/// Reads the ECU name, firmware file, and `already_in_bootloader` flag from the upload.
+/// Reads the ECU name, BIN file and its address, and `already_in_bootloader` flag from the upload.
 async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
     let mut ecu = None;
+    let mut address = None;
     let mut file = None;
     let mut already_in_bootloader = None;
 
@@ -132,6 +134,14 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
                 }
                 ecu = Some(value);
             }
+            Some("address") if address.is_none() => {
+                let value = read_upload_data(field.text()).await?;
+                let parsed = value
+                    .strip_prefix("0x")
+                    .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+                    .ok_or_else(|| bad_request("address must be a hex value such as 0x08010000"))?;
+                address = Some(parsed);
+            }
             Some("already_in_bootloader") if already_in_bootloader.is_none() => {
                 already_in_bootloader =
                     Some(match read_upload_data(field.text()).await?.as_str() {
@@ -143,7 +153,7 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
                     });
             }
             Some("file") if file.is_none() => {
-                let filename = field.file_name().unwrap_or("firmware.elf").to_owned();
+                let filename = field.file_name().unwrap_or("firmware.bin").to_owned();
                 let mut bytes = Vec::new();
                 while let Some(chunk) = read_upload_data(field.chunk()).await? {
                     bytes.extend_from_slice(&chunk);
@@ -157,6 +167,8 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
     let (filename, file) = file.ok_or_else(|| bad_request("missing file field"))?;
     Ok(Upload {
         ecu: ecu.ok_or_else(|| bad_request("missing ecu field"))?,
+        address: address
+            .ok_or_else(|| bad_request("missing address field; update can-flash-cli"))?,
         file,
         filename,
         already_in_bootloader: already_in_bootloader.unwrap_or(false),
@@ -181,7 +193,7 @@ async fn flash(
     let interface = server.interface.clone();
     let response_id = ecu.response_can_id().map_err(bad_request)?;
     let (image, can, permit) = tokio::task::spawn_blocking(move || {
-        let image = firmware::load_elf(&upload.file, &mcu).map_err(bad_request)?;
+        let image = firmware::load_bin(upload.file, upload.address, &mcu).map_err(bad_request)?;
         let can = SocketCan::open(&interface).map_err(|e| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -321,16 +333,17 @@ mod tests {
             drop(permit);
             let response = app.clone().oneshot(request("--test--\r\n")).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let response = app.oneshot(request("--test\r\nContent-Disposition: form-data; name=\"ecu\"\r\n\r\nunknown\r\n--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"app\"\r\n\r\n\x7fELFtest\r\n--test--\r\n")).await.unwrap();
+            let response = app.oneshot(request("--test\r\nContent-Disposition: form-data; name=\"ecu\"\r\n\r\nunknown\r\n--test\r\nContent-Disposition: form-data; name=\"address\"\r\n\r\n0x08010000\r\n--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"app.bin\"\r\n\r\ntest\r\n--test--\r\n")).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(status(State(server)).await, "idle");
         });
     }
 
-    fn upload(filename: &str, contents: &str) -> Request<Body> {
+    fn upload(address: &str, contents: &str) -> Request<Body> {
         let body = format!(
             "--test\r\nContent-Disposition: form-data; name=\"ecu\"\r\n\r\nmsb_front\r\n\
-             --test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n\
+             --test\r\nContent-Disposition: form-data; name=\"address\"\r\n\r\n{address}\r\n\
+             --test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"app.bin\"\r\n\r\n\
              {contents}\r\n--test--\r\n"
         );
         Request::post("/flash")
@@ -363,16 +376,15 @@ mod tests {
                     .with_state(server.clone())
             };
 
-            // Accepted as an ELF, then rejected by the firmware loader.
-            let (status, body) = send(app(MAX_UPLOAD), upload("app.elf", "\x7fELF")).await;
+            let (status, body) = send(app(MAX_UPLOAD), upload("0x08020000", "firmware")).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(body, "ELF file is too short");
+            assert_eq!(body, "firmware starts at 0x08020000; expected 0x08010000");
 
-            let (status, body) = send(app(MAX_UPLOAD), upload("app.hex", ":00000001FF")).await;
+            let (status, body) = send(app(MAX_UPLOAD), upload("0x08010000", "short")).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(body, "file must be an ELF image");
+            assert_eq!(body, "firmware does not contain a complete vector table");
 
-            let (status, body) = send(app(256), upload("app.elf", &"0".repeat(1000))).await;
+            let (status, body) = send(app(256), upload("0x08010000", &"0".repeat(1000))).await;
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(body, "firmware file exceeds the 2 MB upload limit");
         });

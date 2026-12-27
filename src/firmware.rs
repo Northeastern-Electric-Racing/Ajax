@@ -36,10 +36,10 @@ pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
         .to_ascii_lowercase();
 
     let firmware = match extension.as_str() {
-        "bin" => load_bin(file, mcu),
-        "hex" | "ihex" => create_mapped(mcu, "HEX", read_hex(file, mcu)?)?,
-        "elf" | "axf" => return load_elf(&file, mcu),
-        _ if file.starts_with(ELF_MAGIC) => return load_elf(&file, mcu),
+        "bin" => return load_bin(file, mcu.flash.address, mcu),
+        "hex" | "ihex" => create_mapped("HEX", read_hex(file, mcu)?)?,
+        "elf" | "axf" => create_mapped("ELF", read_elf(&file, mcu)?)?,
+        _ if file.starts_with(ELF_MAGIC) => create_mapped("ELF", read_elf(&file, mcu)?)?,
         _ => anyhow::bail!(
             "unsupported firmware format; expected .bin, .hex, .ihex, .elf, .axf, or an extensionless ELF binary"
         ),
@@ -49,21 +49,16 @@ pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
     Ok(firmware)
 }
 
-/// Loads an image from the contents of an ELF file and validates it.
-pub fn load_elf(elf: &[u8], mcu: &McuDefinition) -> Result<Firmware> {
-    let firmware = create_mapped(mcu, "ELF", read_elf(elf, mcu)?)?;
-    validate(&firmware, mcu)?;
-    Ok(firmware)
-}
-
-/// Loads a raw binary, placed at the start of the flash region.
-fn load_bin(data: Vec<u8>, mcu: &McuDefinition) -> Firmware {
-    Firmware {
+/// Loads an image from the contents of a BIN file built for `address`, and validates it.
+pub fn load_bin(data: Vec<u8>, address: u32, mcu: &McuDefinition) -> Result<Firmware> {
+    let firmware = Firmware {
         crc32: crc32_stm32(&data),
         data,
-        address: mcu.flash.address,
+        address,
         format: "BIN",
-    }
+    };
+    validate(&firmware, mcu)?;
+    Ok(firmware)
 }
 
 /// Parses Intel HEX records into bytes by address.
@@ -205,22 +200,13 @@ fn read_elf(elf: &[u8], mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
     Ok(memory)
 }
 
-/// Flattens bytes by address into one image from the flash start, filling gaps with 0xFF.
-fn create_mapped(
-    mcu: &McuDefinition,
-    format: &'static str,
-    memory: BTreeMap<u32, u8>,
-) -> Result<Firmware> {
+/// Flattens bytes by address into one image, filling gaps with 0xFF.
+fn create_mapped(format: &'static str, memory: BTreeMap<u32, u8>) -> Result<Firmware> {
     let first = *memory
         .keys()
         .next()
         .ok_or_else(|| anyhow::anyhow!("firmware contains no flash data"))?;
     let last = *memory.keys().next_back().unwrap();
-    anyhow::ensure!(
-        first == mcu.flash.address,
-        "firmware starts at 0x{first:08X}; expected 0x{:08X}",
-        mcu.flash.address
-    );
 
     let mut data = vec![0xFFu8; (last - first + 1) as usize];
     for (address, value) in memory {
@@ -234,8 +220,14 @@ fn create_mapped(
     })
 }
 
-/// Checks the image's size, and that its vector table points into RAM and flash.
+/// Checks the image's address and size, and that its vector table points into RAM and flash.
 fn validate(firmware: &Firmware, mcu: &McuDefinition) -> Result<()> {
+    anyhow::ensure!(
+        firmware.address == mcu.flash.address,
+        "firmware starts at 0x{:08X}; expected 0x{:08X}",
+        firmware.address,
+        mcu.flash.address
+    );
     anyhow::ensure!(
         firmware.data.len() >= 8,
         "firmware does not contain a complete vector table"
