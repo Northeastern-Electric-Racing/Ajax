@@ -57,66 +57,28 @@ pub enum WriteReply {
     Nacked(NackReason),
 }
 
-/// Why the bootloader NACKed a command.
+/// Why the bootloader NACKed a command, displayed as text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NackReason {
-    NotStarted,
-    BadOffset,
-    OutOfRange,
-    FrameTooLong,
-    FlashFailed,
-    InvalidRequest,
-    EraseFailed,
-    ImageIncomplete,
-    CrcMismatch,
-    ReadFailed,
-    NotVerified,
-    ActivateFailed,
-    NoValidApp,
-    UnknownCommand,
-    Unknown(u8),
-}
-
-impl From<u8> for NackReason {
-    fn from(byte: u8) -> Self {
-        match byte {
-            0x01 => Self::NotStarted,
-            0x02 => Self::BadOffset,
-            0x03 => Self::OutOfRange,
-            0x04 => Self::FrameTooLong,
-            0x05 => Self::FlashFailed,
-            0x06 => Self::InvalidRequest,
-            0x07 => Self::EraseFailed,
-            0x08 => Self::ImageIncomplete,
-            0x09 => Self::CrcMismatch,
-            0x0A => Self::ReadFailed,
-            0x0B => Self::NotVerified,
-            0x0C => Self::ActivateFailed,
-            0x0D => Self::NoValidApp,
-            0x0E => Self::UnknownCommand,
-            other => Self::Unknown(other),
-        }
-    }
-}
+pub struct NackReason(pub u8);
 
 impl fmt::Display for NackReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotStarted => f.write_str("update not started"),
-            Self::BadOffset => f.write_str("offset is not the next expected block"),
-            Self::OutOfRange => f.write_str("size, alignment, or range out of bounds"),
-            Self::FrameTooLong => f.write_str("data frame longer than the block"),
-            Self::FlashFailed => f.write_str("flash write failed"),
-            Self::InvalidRequest => f.write_str("invalid request"),
-            Self::EraseFailed => f.write_str("flash erase failed"),
-            Self::ImageIncomplete => f.write_str("image not fully written"),
-            Self::CrcMismatch => f.write_str("CRC mismatch or invalid image"),
-            Self::ReadFailed => f.write_str("flash read failed"),
-            Self::NotVerified => f.write_str("image not verified"),
-            Self::ActivateFailed => f.write_str("marking the image for swap failed"),
-            Self::NoValidApp => f.write_str("no valid application"),
-            Self::UnknownCommand => f.write_str("unknown command"),
-            Self::Unknown(byte) => write!(f, "unknown reason 0x{byte:02X}"),
+        match self.0 {
+            0x01 => f.write_str("update not started"),
+            0x02 => f.write_str("offset is not the next expected block"),
+            0x03 => f.write_str("size, alignment, or range out of bounds"),
+            0x04 => f.write_str("data frame longer than the block"),
+            0x05 => f.write_str("flash write failed"),
+            0x06 => f.write_str("invalid request"),
+            0x07 => f.write_str("flash erase failed"),
+            0x08 => f.write_str("image not fully written"),
+            0x09 => f.write_str("CRC mismatch or invalid image"),
+            0x0A => f.write_str("flash read failed"),
+            0x0B => f.write_str("image not verified"),
+            0x0C => f.write_str("marking the image for swap failed"),
+            0x0D => f.write_str("no valid application"),
+            0x0E => f.write_str("unknown command"),
+            other => write!(f, "unknown reason 0x{other:02X}"),
         }
     }
 }
@@ -125,7 +87,7 @@ impl fmt::Display for NackReason {
 pub fn parse_ack(data: &[u8], command: u8) -> Option<Result<(), NackReason>> {
     match *data {
         [ACK, opcode] if opcode == command => Some(Ok(())),
-        [NACK, opcode, reason] if opcode == command => Some(Err(reason.into())),
+        [NACK, opcode, reason] if opcode == command => Some(Err(NackReason(reason))),
         _ => None,
     }
 }
@@ -133,7 +95,7 @@ pub fn parse_ack(data: &[u8], command: u8) -> Option<Result<(), NackReason>> {
 /// Parses a WRITE_MEMORY reply.
 pub fn parse_write_reply(data: &[u8]) -> Option<WriteReply> {
     match *data {
-        [NACK, WRITE_MEMORY, reason] => Some(WriteReply::Nacked(reason.into())),
+        [NACK, WRITE_MEMORY, reason] => Some(WriteReply::Nacked(NackReason(reason))),
         [ACK, WRITE_MEMORY, WRITE_READY, next, window] => Some(WriteReply::Ready { next, window }),
         [ACK, WRITE_MEMORY, WRITE_DONE] => Some(WriteReply::Written),
         _ => None,
@@ -168,7 +130,7 @@ mod tests {
         assert_eq!(parse_ack(&[ACK, COMPUTE_CRC], COMPUTE_CRC), Some(Ok(())));
         assert_eq!(
             parse_ack(&[NACK, COMPUTE_CRC, 0x09], COMPUTE_CRC),
-            Some(Err(NackReason::CrcMismatch))
+            Some(Err(NackReason(0x09)))
         );
         assert_eq!(parse_ack(&[NACK, ACTIVATE], ACTIVATE), None);
         assert_eq!(parse_ack(&[ACK, ACTIVATE], COMPUTE_CRC), None);
@@ -188,7 +150,7 @@ mod tests {
         );
         assert_eq!(
             parse_write_reply(&[NACK, WRITE_MEMORY, 0x05]),
-            Some(WriteReply::Nacked(NackReason::FlashFailed))
+            Some(WriteReply::Nacked(NackReason(0x05)))
         );
     }
 }
