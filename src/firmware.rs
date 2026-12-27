@@ -3,28 +3,14 @@
 use crate::types::Firmware;
 use ajax_config::types::McuDefinition;
 use anyhow::{Context, Result};
+use crc::{CRC_32_MPEG_2, Crc};
+use ihex::Record;
+use object::{
+    LittleEndian,
+    elf::{ELFMAG, EM_ARM, FileHeader32, PT_LOAD},
+    read::elf::{FileHeader, ProgramHeader},
+};
 use std::{collections::BTreeMap, fs, path::Path};
-
-const CRC_POLYNOMIAL: u32 = 0x04C1_1DB7;
-
-// Values from the ELF format.
-const ELF_MAGIC: &[u8] = b"\x7FELF";
-const ELFCLASS32: u8 = 1;
-const ELFDATA2LSB: u8 = 1;
-const EM_ARM: u16 = 40;
-const PT_LOAD: u32 = 1;
-const ELF_HEADER_SIZE: usize = 52;
-const PROGRAM_HEADER_SIZE: usize = 32;
-
-// Values from the Intel HEX format.
-const HEX_DATA: u8 = 0x00;
-const HEX_END_OF_FILE: u8 = 0x01;
-const HEX_SEGMENT_ADDRESS: u8 = 0x02;
-const HEX_SEGMENT_START: u8 = 0x03;
-const HEX_LINEAR_ADDRESS: u8 = 0x04;
-const HEX_LINEAR_START: u8 = 0x05;
-/// Bytes in a record besides its data: length, address, type, and checksum.
-const HEX_RECORD_OVERHEAD: usize = 5;
 
 /// Loads an image by file extension, or by ELF header if there is none, and validates it.
 pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
@@ -39,7 +25,7 @@ pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
         "bin" => return load_bin(file, mcu.flash.address, mcu),
         "hex" | "ihex" => create_mapped("HEX", read_hex(file, mcu)?)?,
         "elf" | "axf" => create_mapped("ELF", read_elf(&file, mcu)?)?,
-        _ if file.starts_with(ELF_MAGIC) => create_mapped("ELF", read_elf(&file, mcu)?)?,
+        _ if file.starts_with(&ELFMAG) => create_mapped("ELF", read_elf(&file, mcu)?)?,
         _ => anyhow::bail!(
             "unsupported firmware format; expected .bin, .hex, .ihex, .elf, .axf, or an extensionless ELF binary"
         ),
@@ -75,63 +61,21 @@ fn read_hex(file: Vec<u8>, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
         if line.is_empty() {
             continue;
         }
-        anyhow::ensure!(
-            line.starts_with(':'),
-            "invalid HEX record at line {}",
-            line_index + 1
-        );
-        let raw = decode_hex(&line[1..])
+        let record = Record::from_record_string(line)
             .with_context(|| format!("invalid HEX at line {}", line_index + 1))?;
-        anyhow::ensure!(
-            raw.len() >= HEX_RECORD_OVERHEAD,
-            "HEX record too short at line {}",
-            line_index + 1
-        );
-        let length = raw[0] as usize;
-        anyhow::ensure!(
-            raw.len() == length + HEX_RECORD_OVERHEAD,
-            "HEX length mismatch at line {}",
-            line_index + 1
-        );
-        let checksum = raw.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
-        anyhow::ensure!(
-            checksum == 0,
-            "HEX checksum failed at line {}",
-            line_index + 1
-        );
-
-        let offset = u16::from_be_bytes([raw[1], raw[2]]) as u32;
-        let record_type = raw[3];
-        let payload = &raw[4..4 + length];
-
-        match record_type {
-            HEX_DATA => {
-                let address = address_base + offset;
-                // Check before storing the data, so a large file cannot use up memory.
-                anyhow::ensure!(
-                    address >= mcu.flash.address
-                        && (address as u64 + length as u64) <= mcu.flash.end() as u64,
-                    "HEX data at 0x{address:08X} is outside the flash region"
-                );
-                for (i, value) in payload.iter().enumerate() {
-                    insert_byte(&mut memory, address + i as u32, *value)?;
-                }
+        match record {
+            Record::Data { offset, value } => {
+                let address = address_base + u32::from(offset);
+                insert(&mut memory, address, &value, mcu)?;
             }
-            HEX_END_OF_FILE => {
+            Record::EndOfFile => {
                 has_end_record = true;
                 break;
             }
-            HEX_SEGMENT_ADDRESS => {
-                anyhow::ensure!(payload.len() == 2, "invalid extended segment record");
-                address_base = (u16::from_be_bytes([payload[0], payload[1]]) as u32) << 4;
-            }
-            HEX_LINEAR_ADDRESS => {
-                anyhow::ensure!(payload.len() == 2, "invalid extended linear record");
-                address_base = (u16::from_be_bytes([payload[0], payload[1]]) as u32) << 16;
-            }
+            Record::ExtendedSegmentAddress(segment) => address_base = u32::from(segment) << 4,
+            Record::ExtendedLinearAddress(upper) => address_base = u32::from(upper) << 16,
             // Start addresses are not part of the image.
-            HEX_SEGMENT_START | HEX_LINEAR_START => {}
-            other => anyhow::bail!("unsupported HEX record type 0x{other:02X}"),
+            Record::StartSegmentAddress { .. } | Record::StartLinearAddress(_) => {}
         }
     }
     anyhow::ensure!(has_end_record, "HEX file is incomplete: no end record");
@@ -140,61 +84,26 @@ fn read_hex(file: Vec<u8>, mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
 
 /// Collects the bytes of loadable 32-bit ARM ELF segments by address.
 fn read_elf(elf: &[u8], mcu: &McuDefinition) -> Result<BTreeMap<u32, u8>> {
-    anyhow::ensure!(elf.starts_with(ELF_MAGIC), "file must be an ELF image");
-    anyhow::ensure!(elf.len() >= ELF_HEADER_SIZE, "ELF file is too short");
-    anyhow::ensure!(elf[4] == ELFCLASS32, "only 32-bit ELF is supported");
-    anyhow::ensure!(elf[5] == ELFDATA2LSB, "only little-endian ELF is supported");
-    anyhow::ensure!(u16_le(elf, 18) == EM_ARM, "ELF is not ARM");
-
-    let phoff = u32_le(elf, 28) as usize;
-    let phentsize = u16_le(elf, 42) as usize;
-    let phnum = u16_le(elf, 44) as usize;
-    anyhow::ensure!(
-        phentsize >= PROGRAM_HEADER_SIZE,
-        "invalid ELF program header size"
-    );
+    let header = FileHeader32::<LittleEndian>::parse(elf).context("invalid ELF file")?;
+    anyhow::ensure!(header.e_machine(LittleEndian) == EM_ARM, "ELF is not ARM");
 
     let mut memory = BTreeMap::new();
-    for index in 0..phnum {
-        let off = phoff
-            .checked_add(index * phentsize)
-            .ok_or_else(|| anyhow::anyhow!("ELF header overflow"))?;
-        anyhow::ensure!(
-            off + phentsize <= elf.len(),
-            "ELF program header outside file"
-        );
-        let h = &elf[off..off + phentsize];
-        if u32_le(h, 0) != PT_LOAD {
-            continue;
-        }
-
-        let file_offset = u32_le(h, 4) as usize;
-        let virtual_address = u32_le(h, 8);
-        let physical_address = u32_le(h, 12);
-        let file_size = u32_le(h, 16) as usize;
-        // Prefer the load address, where initialized data is stored in flash.
-        let address = if physical_address != 0 {
-            physical_address
-        } else {
-            virtual_address
-        };
-
+    for segment in header
+        .program_headers(LittleEndian, elf)
+        .context("invalid ELF file")?
+    {
+        // Use the load address, where initialized data is stored in flash.
+        let address = segment.p_paddr(LittleEndian);
+        let data = segment
+            .data(LittleEndian, elf)
+            .ok()
+            .context("ELF segment is outside the file")?;
         // RAM-only segments are not flashed; everything else must fit the flash region.
-        if file_size == 0 || (mcu.ram.address..mcu.ram.end()).contains(&address) {
-            continue;
-        }
-        anyhow::ensure!(
-            address >= mcu.flash.address
-                && (address as u64 + file_size as u64) <= mcu.flash.end() as u64,
-            "ELF segment at 0x{address:08X} is outside the flash region"
-        );
-        anyhow::ensure!(
-            file_offset + file_size <= elf.len(),
-            "ELF loadable segment outside file"
-        );
-
-        for (i, value) in elf[file_offset..file_offset + file_size].iter().enumerate() {
-            insert_byte(&mut memory, address + i as u32, *value)?;
+        if segment.p_type(LittleEndian) == PT_LOAD
+            && !data.is_empty()
+            && !(mcu.ram.address..mcu.ram.end()).contains(&address)
+        {
+            insert(&mut memory, address, data, mcu)?;
         }
     }
     Ok(memory)
@@ -252,45 +161,33 @@ fn validate(firmware: &Firmware, mcu: &McuDefinition) -> Result<()> {
     Ok(())
 }
 
-/// CRC-32 as the bootloader computes it: polynomial 0x04C11DB7, initial 0xFFFFFFFF, no reflection.
-pub fn crc32_stm32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &value in data {
-        crc ^= (value as u32) << 24;
-        for _ in 0..8 {
-            crc = if crc & 0x8000_0000 != 0 {
-                (crc << 1) ^ CRC_POLYNOMIAL
-            } else {
-                crc << 1
-            };
+/// CRC-32 as the bootloader computes it.
+fn crc32_stm32(data: &[u8]) -> u32 {
+    Crc::<u32>::new(&CRC_32_MPEG_2).checksum(data)
+}
+
+/// Stores data by address, rejecting data outside flash or that conflicts with earlier data.
+fn insert(
+    memory: &mut BTreeMap<u32, u8>,
+    address: u32,
+    data: &[u8],
+    mcu: &McuDefinition,
+) -> Result<()> {
+    // Check before storing the data, so a large file cannot use up memory.
+    anyhow::ensure!(
+        address >= mcu.flash.address
+            && (address as u64 + data.len() as u64) <= mcu.flash.end() as u64,
+        "firmware data at 0x{address:08X} is outside the flash region"
+    );
+    for (address, &value) in (address..).zip(data) {
+        if let Some(old) = memory.insert(address, value) {
+            anyhow::ensure!(
+                old == value,
+                "conflicting firmware bytes at 0x{address:08X}"
+            );
         }
     }
-    crc
-}
-
-/// Stores a byte, rejecting a different value already at that address.
-fn insert_byte(memory: &mut BTreeMap<u32, u8>, address: u32, value: u8) -> Result<()> {
-    if let Some(old) = memory.insert(address, value) {
-        anyhow::ensure!(
-            old == value,
-            "conflicting firmware bytes at 0x{address:08X}"
-        );
-    }
     Ok(())
-}
-
-fn decode_hex(text: &str) -> Result<Vec<u8>> {
-    anyhow::ensure!(text.is_ascii(), "non-ASCII hex characters");
-    anyhow::ensure!(text.len().is_multiple_of(2), "odd hex length");
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for i in (0..text.len()).step_by(2) {
-        out.push(u8::from_str_radix(&text[i..i + 2], 16)?);
-    }
-    Ok(out)
-}
-
-fn u16_le(data: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
 }
 
 fn u32_le(data: &[u8], offset: usize) -> u32 {
@@ -320,7 +217,7 @@ mod tests {
     #[test]
     fn rejects_non_ascii_hex() {
         let error = read_hex_error(":10000000é0\n".as_bytes());
-        assert!(error.contains("non-ASCII hex characters"));
+        assert!(error.contains("invalid characters"));
     }
 
     #[test]
@@ -349,7 +246,7 @@ mod tests {
         ] {
             assert_eq!(
                 read_hex_error(hex.as_bytes()),
-                format!("HEX data at {address} is outside the flash region")
+                format!("firmware data at {address} is outside the flash region")
             );
         }
     }

@@ -1,13 +1,6 @@
 //! HTTP server for firmware uploads, using the same validation and flashing as the CLI.
 
-use std::{
-    convert::Infallible,
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    task::{Context as TaskContext, Poll},
-    time::Duration,
-};
+use std::{convert::Infallible, future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -21,6 +14,7 @@ use axum::{
 };
 use socket2::SockRef;
 use tokio::sync::{Semaphore, mpsc};
+use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 
 use crate::{can::SocketCan, config, firmware, flash::FirmwareFlashManager};
 use ajax_config::types::ConfigFile;
@@ -283,7 +277,7 @@ async fn flash(
             ("cache-control", "no-cache"),
             ("x-accel-buffering", "no"),
         ],
-        Body::from_stream(ProgressStream(receiver)),
+        Body::from_stream(UnboundedReceiverStream::new(receiver).map(Ok::<_, Infallible>)),
     )
         .into_response())
 }
@@ -291,20 +285,6 @@ async fn flash(
 fn send_event(sender: &mpsc::UnboundedSender<Bytes>, event: serde_json::Value) {
     // The worker checks whether the receiver closed before further CAN operations.
     let _ = sender.send(Bytes::from(format!("{event}\n")));
-}
-
-/// Streams progress events into the HTTP response body.
-struct ProgressStream(mpsc::UnboundedReceiver<Bytes>);
-
-impl futures_core::Stream for ProgressStream {
-    type Item = Result<Bytes, Infallible>;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(context).map(|item| item.map(Ok))
-    }
 }
 
 #[cfg(test)]

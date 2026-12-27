@@ -9,14 +9,17 @@ rust-version = "1.88"
 
 [dependencies]
 ajax-config = { path = "ajax-config" }
-futures-core = "0.3"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+crc = "3"
+ihex = "3"
+object = { version = "0.41.1", default-features = false, features = ["elf", "read_core", "std", "unaligned"] }
 serde_json = "1"
 socketcan = "3.6.2"
 
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+tokio-stream = { version = "0.1", default-features = false }
 socket2 = { version = "0.6", features = ["all"] }
 
 [build-dependencies]

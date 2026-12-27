@@ -216,16 +216,11 @@ impl FirmwareFlashManager {
             "image size exceeds bootloader protocol limit"
         );
         let len = image.data.len() as u32;
-        let request = [
-            protocol::START_UPDATE,
-            (len >> 16) as u8,
-            (len >> 8) as u8,
-            len as u8,
-            (image.crc32 >> 24) as u8,
-            (image.crc32 >> 16) as u8,
-            (image.crc32 >> 8) as u8,
-            image.crc32 as u8,
-        ];
+        let mut request = [0u8; 8];
+        request[0] = protocol::START_UPDATE;
+        // The size is sent in 3 bytes.
+        request[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
+        request[4..].copy_from_slice(&image.crc32.to_be_bytes());
         self.send_command_wait_ack(&request, protocol::START_UPDATE, ERASE_TIMEOUT)
     }
 
