@@ -100,7 +100,7 @@ impl EcuDefinition {
     }
 }
 
-// Decimal JSON numbers or quoted hexadecimal values with a 0x prefix.
+/// Decimal JSON numbers or quoted hexadecimal values with a 0x prefix.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Unsigned {

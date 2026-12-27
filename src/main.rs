@@ -24,7 +24,7 @@ struct Cli {
     #[arg(long, global = true, default_value = "can0")]
     interface: String,
 
-    /// ECU name from config (for example BMS or VCU)
+    /// ECU name from config (for example BMS or VCU).
     #[arg(long)]
     ecu: Option<String>,
 
@@ -34,21 +34,21 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Run the HTTP server for firmware uploads
+    /// Run the HTTP server for firmware uploads.
     Serve {
         /// HTTP server port.
         #[arg(long, default_value_t = 8083, value_parser = clap::value_parser!(u16).range(1024..))]
         port: u16,
     },
-    /// Ping the bootloader
+    /// Ping the bootloader.
     Ping,
-    /// Read bootloader version
+    /// Read bootloader version.
     Version,
-    /// Request application -> bootloader transition, then verify with ping
+    /// Request application -> bootloader transition, then verify with ping.
     EnterBootloader,
-    /// Start the logical application image
+    /// Start the logical application image.
     StartApp,
-    /// Program, CRC-verify, and activate a firmware image
+    /// Program, CRC-verify, and activate a firmware image.
     Flash {
         file: PathBuf,
         #[arg(long)]
