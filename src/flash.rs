@@ -257,13 +257,13 @@ impl FirmwareFlashManager {
                     &mut furthest_frame,
                     &mut stalled_attempts,
                 )
-                .with_context(|| format!("writing block at 0x{offset:08X}"))?;
+                .with_context(|| format!("writing block at offset 0x{offset:08X}"))?;
             if written {
                 return Ok(());
             }
             anyhow::ensure!(
                 stalled_attempts < MAX_WRITE_ATTEMPTS,
-                "block at 0x{offset:08X} made no progress after {MAX_WRITE_ATTEMPTS} attempts"
+                "block at offset 0x{offset:08X} made no progress after {MAX_WRITE_ATTEMPTS} attempts"
             );
             self.wait(RETRY_DELAY)?;
         }
