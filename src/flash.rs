@@ -86,7 +86,9 @@ impl FirmwareFlashManager {
         let id = self.ecu.boot_request_can_id()?;
 
         for attempt in 1..=MAX_ATTEMPTS {
-            self.can.send(id, &self.boot_request_data)?;
+            self.can
+                .send(id, &self.boot_request_data)
+                .context("failed to enter bootloader")?;
             self.wait(BOOT_DELAY)?;
 
             if self
