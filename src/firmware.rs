@@ -22,7 +22,7 @@ pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
         .to_ascii_lowercase();
 
     let firmware = match extension.as_str() {
-        "bin" => return load_bin(file, mcu.flash.address, mcu),
+        "bin" => load_bin(file, mcu.flash.address),
         "hex" | "ihex" => create_mapped("HEX", read_hex(file, mcu)?)?,
         "elf" | "axf" => create_mapped("ELF", read_elf(&file, mcu)?)?,
         _ if file.starts_with(&ELFMAG) => create_mapped("ELF", read_elf(&file, mcu)?)?,
@@ -35,16 +35,14 @@ pub fn load(path: &Path, mcu: &McuDefinition) -> Result<Firmware> {
     Ok(firmware)
 }
 
-/// Loads an image from the contents of a BIN file built for `address`, and validates it.
-pub fn load_bin(data: Vec<u8>, address: u32, mcu: &McuDefinition) -> Result<Firmware> {
-    let firmware = Firmware {
+/// Loads an image from the contents of a BIN file built for `address`, without validating it.
+pub fn load_bin(data: Vec<u8>, address: u32) -> Firmware {
+    Firmware {
         crc32: crc32_stm32(&data),
         data,
         address,
         format: "BIN",
-    };
-    validate(&firmware, mcu)?;
-    Ok(firmware)
+    }
 }
 
 /// Parses Intel HEX records into bytes by address.
@@ -130,7 +128,7 @@ fn create_mapped(format: &'static str, memory: BTreeMap<u32, u8>) -> Result<Firm
 }
 
 /// Checks the image's address and size, and that its vector table points into RAM and flash.
-fn validate(firmware: &Firmware, mcu: &McuDefinition) -> Result<()> {
+pub fn validate(firmware: &Firmware, mcu: &McuDefinition) -> Result<()> {
     anyhow::ensure!(
         firmware.address == mcu.flash.address,
         "firmware starts at 0x{:08X}; expected 0x{:08X}",
