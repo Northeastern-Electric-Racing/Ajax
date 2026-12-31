@@ -3,7 +3,6 @@
 use std::{
     convert::Infallible,
     future::Future,
-    io::Write,
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
@@ -26,7 +25,8 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::{can::SocketCan, config, firmware, flash::FirmwareFlashManager};
 use ajax_config::types::ConfigFile;
 
-const MAX_UPLOAD: usize = 64 * 1024 * 1024;
+/// Maximum BIN file size the server accepts.
+const MAX_UPLOAD: usize = 2 * 1024 * 1024;
 /// Longest gap in an upload. The total time is not limited, since the link speed varies.
 const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long sent progress may go unacknowledged before the client counts as disconnected.
@@ -81,7 +81,9 @@ async fn status(State(server): State<Arc<Server>>) -> &'static str {
 
 struct Upload {
     ecu: String,
-    file: tempfile::NamedTempFile,
+    address: u32,
+    crc32: u32,
+    file: Vec<u8>,
     filename: String,
     already_in_bootloader: bool,
 }
@@ -113,12 +115,23 @@ async fn read_upload_data<T>(
         .map_err(multipart_error)
 }
 
-/// Reads the ECU name, firmware file, and `already_in_bootloader` flag from the upload.
+/// Parses an upload field written like `0x08010000`.
+fn parse_u32(name: &str, value: &str) -> Result<u32, ApiError> {
+    value
+        .strip_prefix("0x")
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+        .ok_or_else(|| bad_request(format!("{name} must be written like 0x08010000")))
+}
+
+/// Reads the ECU name, BIN file with its address and CRC, and `already_in_bootloader` flag from
+/// the upload.
 async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
     let mut ecu = None;
+    let mut address = None;
+    let mut crc32 = None;
     let mut file = None;
-    let mut filename = String::from("firmware.elf");
     let mut already_in_bootloader = None;
+
     while let Some(mut field) = read_upload_data(multipart.next_field()).await? {
         match field.name() {
             Some("ecu") if ecu.is_none() => {
@@ -127,6 +140,14 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
                     return Err(bad_request("ecu must not be empty"));
                 }
                 ecu = Some(value);
+            }
+            Some("address") if address.is_none() => {
+                let value = read_upload_data(field.text()).await?;
+                address = Some(parse_u32("address", &value)?);
+            }
+            Some("crc32") if crc32.is_none() => {
+                let value = read_upload_data(field.text()).await?;
+                crc32 = Some(parse_u32("crc32", &value)?);
             }
             Some("already_in_bootloader") if already_in_bootloader.is_none() => {
                 already_in_bootloader =
@@ -139,32 +160,24 @@ async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
                     });
             }
             Some("file") if file.is_none() => {
-                filename = field.file_name().unwrap_or("firmware.elf").to_owned();
+                let filename = field.file_name().unwrap_or("firmware.bin").to_owned();
                 let mut bytes = Vec::new();
                 while let Some(chunk) = read_upload_data(field.chunk()).await? {
                     bytes.extend_from_slice(&chunk);
                 }
-                let lowercase = filename.to_ascii_lowercase();
-                let is_hex = lowercase.ends_with(".hex") || lowercase.ends_with(".ihex");
-                if !is_hex && !bytes.starts_with(b"\x7fELF") {
-                    return Err(bad_request("file must be an ELF or Intel HEX image"));
-                }
-                // Never use the client-supplied filename as a filesystem path.
-                let mut temporary = tempfile::Builder::new()
-                    .suffix(if is_hex { ".hex" } else { ".elf" })
-                    .tempfile()
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                temporary
-                    .write_all(&bytes)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                file = Some(temporary);
+                file = Some((filename, bytes));
             }
             _ => return Err(bad_request("unknown or duplicate multipart field")),
         }
     }
+
+    let (filename, file) = file.ok_or_else(|| bad_request("missing file field"))?;
     Ok(Upload {
         ecu: ecu.ok_or_else(|| bad_request("missing ecu field"))?,
-        file: file.ok_or_else(|| bad_request("missing file field"))?,
+        address: address
+            .ok_or_else(|| bad_request("missing address field; update can-flash-cli"))?,
+        crc32: crc32.ok_or_else(|| bad_request("missing crc32 field; update can-flash-cli"))?,
+        file,
         filename,
         already_in_bootloader: already_in_bootloader.unwrap_or(false),
     })
@@ -187,7 +200,15 @@ async fn flash(
     let interface = server.interface.clone();
     let response_id = ecu.response_can_id().map_err(bad_request)?;
     let (image, can, permit) = tokio::task::spawn_blocking(move || {
-        let image = firmware::load(upload.file.path(), &mcu).map_err(bad_request)?;
+        let image = firmware::load_bin(upload.file, upload.address);
+        if image.crc32 != upload.crc32 {
+            return Err(bad_request(format!(
+                "uploaded firmware has CRC 0x{:08X}; expected 0x{:08X}",
+                image.crc32, upload.crc32
+            )));
+        }
+        firmware::validate(&image, &mcu).map_err(bad_request)?;
+
         let can = SocketCan::open(&interface).map_err(|e| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -306,15 +327,25 @@ mod tests {
     fn rejects_invalid_uploads() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let server = Arc::new(Server {
-                config: ConfigFile { application_boot_request_data: vec![0xB0, 0x07, 0x10, 0xAD], mcus: Default::default(), ecus: Default::default() },
+                config: ConfigFile {
+                    application_boot_request_data: vec![0xB0, 0x07, 0x10, 0xAD],
+                    mcus: Default::default(),
+                    ecus: Default::default(),
+                },
                 interface: "nonexistent-test-interface".into(),
                 operation: Arc::new(Semaphore::new(1)),
             });
-            let app = Router::new().route("/flash", post(flash)).route("/status", get(status))
-                .layer(DefaultBodyLimit::max(MAX_UPLOAD)).with_state(server.clone());
-            let request = |body: &str| Request::post("/flash")
-                .header("content-type", "multipart/form-data; boundary=test")
-                .body(Body::from(body.to_owned())).unwrap();
+            let app = Router::new()
+                .route("/flash", post(flash))
+                .route("/status", get(status))
+                .layer(DefaultBodyLimit::max(MAX_UPLOAD))
+                .with_state(server.clone());
+            let request = |body: &str| {
+                Request::post("/flash")
+                    .header("content-type", "multipart/form-data; boundary=test")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap()
+            };
             let permit = server.operation.clone().acquire_owned().await.unwrap();
             assert_eq!(status(State(server.clone())).await, "busy");
             let response = app.clone().oneshot(request("--test--\r\n")).await.unwrap();
@@ -322,18 +353,19 @@ mod tests {
             drop(permit);
             let response = app.clone().oneshot(request("--test--\r\n")).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let response = app.clone().oneshot(request("--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"app\"\r\n\r\nnot-elf\r\n--test--\r\n")).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            let response = app.oneshot(request("--test\r\nContent-Disposition: form-data; name=\"ecu\"\r\n\r\nunknown\r\n--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"app\"\r\n\r\n\x7fELFtest\r\n--test--\r\n")).await.unwrap();
+            let response = app.oneshot(upload("0x08010000", "test")).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(status(State(server)).await, "idle");
         });
     }
 
-    fn upload(filename: &str, contents: &str) -> Request<Body> {
+    fn upload(address: &str, contents: &str) -> Request<Body> {
+        let crc32 = firmware::load_bin(contents.into(), 0).crc32;
         let body = format!(
             "--test\r\nContent-Disposition: form-data; name=\"ecu\"\r\n\r\nmsb_front\r\n\
-             --test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n\
+             --test\r\nContent-Disposition: form-data; name=\"address\"\r\n\r\n{address}\r\n\
+             --test\r\nContent-Disposition: form-data; name=\"crc32\"\r\n\r\n0x{crc32:08X}\r\n\
+             --test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"app.bin\"\r\n\r\n\
              {contents}\r\n--test--\r\n"
         );
         Request::post("/flash")
@@ -352,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_hex_and_reports_upload_errors() {
+    fn reports_upload_errors() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let server = Arc::new(Server {
                 config: config::built_in(),
@@ -366,19 +398,17 @@ mod tests {
                     .with_state(server.clone())
             };
 
-            // Vector table at the flash start: stack 0x20001000, reset handler 0x08010101.
-            let hex = ":020000040801F1\n:080000000010002001010108BD\n:00000001FF";
-            let (status, body) = send(app(MAX_UPLOAD), upload("app.hex", hex)).await;
-            // Parsing passed; only opening the missing CAN interface failed.
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-
-            let (status, body) = send(app(MAX_UPLOAD), upload("app.hex", ":10000000é0")).await;
+            let (status, body) = send(app(MAX_UPLOAD), upload("0x08020000", "firmware")).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(body, "invalid HEX at line 1: non-ASCII hex characters");
+            assert_eq!(body, "firmware starts at 0x08020000; expected 0x08010000");
 
-            let (status, body) = send(app(256), upload("app.hex", &"0".repeat(1000))).await;
+            let (status, body) = send(app(MAX_UPLOAD), upload("0x08010000", "short")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body, "firmware does not contain a complete vector table");
+
+            let (status, body) = send(app(256), upload("0x08010000", &"0".repeat(1000))).await;
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(body, "firmware file exceeds the 64 MB upload limit");
+            assert_eq!(body, "firmware file exceeds the 2 MB upload limit");
         });
     }
 }
