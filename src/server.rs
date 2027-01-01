@@ -2,6 +2,7 @@
 
 use std::{
     convert::Infallible,
+    future::Future,
     io::Write,
     pin::Pin,
     sync::Arc,
@@ -17,13 +18,19 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::ListenerExt,
 };
+use socket2::SockRef;
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{can::SocketCan, config, firmware, flash::FirmwareFlashManager};
 use ajax_config::types::ConfigFile;
 
 const MAX_UPLOAD: usize = 64 * 1024 * 1024;
+/// Longest gap in an upload. The total time is not limited, since the link speed varies.
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long sent progress may go unacknowledged before the client counts as disconnected.
+const CLIENT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 type ApiError = (StatusCode, String);
 
 struct Server {
@@ -49,6 +56,14 @@ pub fn run(config: ConfigFile, interface: String, port: u16) -> Result<()> {
         let listener =
             tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await?;
         println!("Ajax listening on http://{}", listener.local_addr()?);
+        // Close connections that drop silently, which cancels their flash.
+        let listener = listener.tap_io(|stream| {
+            if let Err(error) =
+                SockRef::from(&*stream).set_tcp_user_timeout(Some(CLIENT_ACK_TIMEOUT))
+            {
+                eprintln!("cannot detect silent disconnects: {error}");
+            }
+        });
         axum::serve(listener, app)
             .await
             .context("HTTP server failed")
@@ -88,35 +103,47 @@ fn multipart_error(error: MultipartError) -> ApiError {
     (status, error.body_text())
 }
 
+/// Reads the next data from an upload, failing if it takes longer than `UPLOAD_IDLE_TIMEOUT`.
+async fn read_upload_data<T>(
+    part: impl Future<Output = Result<T, MultipartError>>,
+) -> Result<T, ApiError> {
+    tokio::time::timeout(UPLOAD_IDLE_TIMEOUT, part)
+        .await
+        .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "upload timed out".to_owned()))?
+        .map_err(multipart_error)
+}
+
 /// Reads the ECU name, firmware file, and `already_in_bootloader` flag from the upload.
 async fn read_upload(mut multipart: Multipart) -> Result<Upload, ApiError> {
     let mut ecu = None;
     let mut file = None;
     let mut filename = String::from("firmware.elf");
     let mut already_in_bootloader = None;
-    while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
+    while let Some(mut field) = read_upload_data(multipart.next_field()).await? {
         match field.name() {
             Some("ecu") if ecu.is_none() => {
-                let value = field.text().await.map_err(multipart_error)?;
+                let value = read_upload_data(field.text()).await?;
                 if value.trim().is_empty() {
                     return Err(bad_request("ecu must not be empty"));
                 }
                 ecu = Some(value);
             }
             Some("already_in_bootloader") if already_in_bootloader.is_none() => {
-                already_in_bootloader = Some(
-                    match field.text().await.map_err(multipart_error)?.as_str() {
+                already_in_bootloader =
+                    Some(match read_upload_data(field.text()).await?.as_str() {
                         "true" => true,
                         "false" => false,
                         _ => {
                             return Err(bad_request("already_in_bootloader must be true or false"));
                         }
-                    },
-                );
+                    });
             }
             Some("file") if file.is_none() => {
                 filename = field.file_name().unwrap_or("firmware.elf").to_owned();
-                let bytes = field.bytes().await.map_err(multipart_error)?;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = read_upload_data(field.chunk()).await? {
+                    bytes.extend_from_slice(&chunk);
+                }
                 let lowercase = filename.to_ascii_lowercase();
                 let is_hex = lowercase.ends_with(".hex") || lowercase.ends_with(".ihex");
                 if !is_hex && !bytes.starts_with(b"\x7fELF") {
@@ -153,9 +180,7 @@ async fn flash(
         .clone()
         .try_acquire_owned()
         .map_err(|_| (StatusCode::CONFLICT, "CAN interface is busy".to_owned()))?;
-    let upload = tokio::time::timeout(Duration::from_secs(60), read_upload(multipart))
-        .await
-        .map_err(|_| (StatusCode::REQUEST_TIMEOUT, "upload timed out".to_owned()))??;
+    let upload = read_upload(multipart).await?;
     let (ecu, mcu) = config::select_ecu(&server.config, &upload.ecu).map_err(bad_request)?;
 
     // Validate before starting the response so input/CAN setup failures keep HTTP error codes.
